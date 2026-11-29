@@ -160,7 +160,7 @@ struct display_vram_t : display_t {
     if (fake::direct_fails) return -1;
 '''
 program += init_lookup + "\n    return 0;\n  }\n"
-program += '\n'.join(function(m) for m in ('      std::optional<hdr::hyprland_source_e> hyprland_connector_source(', '      std::optional<hdr::hyprland_source_e> hyprland_blob_source(', '      bool initialize_capture_source(', '      bool capture_source_unchanged(')) + "\n" + function("      bool is_hdr() {") + "\n"
+program += '\n'.join(function(m) for m in ('      std::optional<hdr::hyprland_source_e> hyprland_connector_source(', '      std::optional<hdr::hyprland_source_e> hyprland_blob_source(', '      bool initialize_capture_source(', '      bool capture_source_unchanged(', '      bool session_layout_changed(')) + "\n" + function("      bool is_hdr() {") + "\n"
 program += refresh_prefix + r'''
     (void)sd;
     (void)frame_timestamp;

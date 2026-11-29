@@ -1385,17 +1385,19 @@ namespace platf {
         }
       }
 
+      // Absolute input maps onto the session's whole layout: once an output comes, goes, moves
+      // or scales, this capture's touch port is wrong. The next one publishes the new layout.
+      bool session_layout_changed() {
+        if (!session_layout_watched) return false;
+        const auto now = kms::session_layout_now.load(std::memory_order_relaxed);
+        if (!now || now == session_layout_at_start) return false;
+        BOOST_LOG(info) << "Reinitializing capture: the output layout changed, absolute input maps onto all of it"sv;
+        return true;
+      }
+
       inline capture_e refresh(egl::owned_surface_t &surface, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
         auto *sd = &surface.sd;
-        // Absolute input maps onto the session's whole layout: once an output comes, goes, moves
-        // or scales, this capture's touch port is wrong. The next one publishes the new layout.
-        if (session_layout_watched) {
-          const auto now = kms::session_layout_now.load(std::memory_order_relaxed);
-          if (now && now != session_layout_at_start) {
-            BOOST_LOG(info) << "Reinitializing capture: the output layout changed, absolute input maps onto all of it"sv;
-            return capture_e::reinit;
-          }
-        }
+        if (session_layout_changed()) return capture_e::reinit;
         // Recheck current connector state before delivering any frame. This
         // also rejects metadata changes that reuse the original blob ID.
         if (!capture_source_unchanged()) {
@@ -1921,6 +1923,8 @@ namespace platf {
         bool *cursor
       ) {
         while (presentation_mode.event_capture_enabled()) {
+          // An idle display presents nothing, so refresh() can't be left to notice.
+          if (session_layout_changed()) return platf::capture_e::reinit;
           if (presentation_pending) {
             const auto decision_timestamp = std::chrono::steady_clock::now();
             const auto limiter_before = presentation_rate_limiter.diagnostic_state(decision_timestamp);
