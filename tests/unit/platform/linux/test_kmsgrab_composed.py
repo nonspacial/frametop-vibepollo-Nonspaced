@@ -76,8 +76,8 @@ void reset(std::vector<read_e> sequence) {
 }
 namespace kms {
 inline std::mutex display_mutex;
-// The Hyprland layout watch refresh() reads (0: not Hyprland, as here).
-inline std::atomic<std::uint64_t> hyprland_layout_size_now {0};
+// The session layout watch refresh() reads (0: none, as here).
+inline std::atomic<std::uint64_t> session_layout_now {0};
 using prop_t=std::unique_ptr<drmModePropertyRes>;
 using obj_prop_t=std::unique_ptr<drmModeObjectProperties>;
 using prop_blob_t=std::unique_ptr<drmModePropertyBlobRes>;
@@ -152,7 +152,8 @@ struct display_vram_t : display_t {
   std::optional<std::uint64_t> hdr_metadata_blob_id;
   hdr::generation_t hdr_metadata_generation;
   hdr::hyprland_source_e connector_source{hdr::hyprland_source_e::sdr};
-  std::uint64_t hyprland_layout_at_start = 0;
+  std::uint64_t session_layout_at_start = 0;
+  bool session_layout_watched = false;
   explicit display_vram_t(mem_type_e) {}
   int init(const std::string& name, const video::config_t&) {
     assert(name=="DP-1");

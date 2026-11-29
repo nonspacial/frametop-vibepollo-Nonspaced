@@ -58,7 +58,7 @@ namespace fs = std::filesystem;
 
 namespace platf {
 
-  static void watch_hyprland_layout();
+  static void watch_session_layout();
 
   namespace kms {
 
@@ -176,14 +176,10 @@ namespace platf {
     static int env_logical_width;
     static int env_logical_height;
 
-    // Hyprland layout sizes, width << 32 | height (0: none): the one the last enumeration mapped
-    // absolute input onto, and the latest one watch_hyprland_layout read.
-    static std::atomic<std::uint64_t> hyprland_layout_size {0};
-    static std::atomic<std::uint64_t> hyprland_layout_size_now {0};
-
-    inline std::uint64_t pack_size(int width, int height) {
-      return (std::uint64_t(std::uint32_t(width)) << 32) | std::uint32_t(height);
-    }
+    // Session layout fingerprints (0: none): the layout the last enumeration mapped absolute
+    // input onto, and the latest one watch_session_layout read.
+    static std::atomic<std::uint64_t> session_layout {0};
+    static std::atomic<std::uint64_t> session_layout_now {0};
 
     std::string_view plane_type(std::uint64_t val) {
       switch (val) {
@@ -966,9 +962,10 @@ namespace platf {
             this->env_logical_width = ::platf::kms::env_logical_width;
             this->env_logical_height = ::platf::kms::env_logical_height;
 
-            this->hyprland_layout_at_start = ::platf::kms::hyprland_layout_size;
-            if (this->hyprland_layout_at_start) {
-              watch_hyprland_layout();
+            this->session_layout_at_start = ::platf::kms::session_layout;
+            this->session_layout_watched = linux_display::machine_layout_session();
+            if (this->session_layout_watched) {
+              watch_session_layout();
             }
 
             auto monitor = pos->crtc_to_monitor.find(plane->crtc_id);
@@ -1390,13 +1387,12 @@ namespace platf {
 
       inline capture_e refresh(egl::owned_surface_t &surface, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
         auto *sd = &surface.sd;
-        // Absolute input maps onto Hyprland's whole layout: once it changes size (an output came
-        // or went), this capture's touch port is wrong. The next one publishes the new size.
-        if (hyprland_layout_at_start) {
-          const auto now = kms::hyprland_layout_size_now.load(std::memory_order_relaxed);
-          if (now && now != hyprland_layout_at_start) {
-            BOOST_LOG(info) << "Reinitializing capture: the Hyprland layout is now "sv << (now >> 32) << 'x'
-                            << (now & 0xffffffffu) << ", absolute input maps onto all of it"sv;
+        // Absolute input maps onto the session's whole layout: once an output comes, goes, moves
+        // or scales, this capture's touch port is wrong. The next one publishes the new layout.
+        if (session_layout_watched) {
+          const auto now = kms::session_layout_now.load(std::memory_order_relaxed);
+          if (now && now != session_layout_at_start) {
+            BOOST_LOG(info) << "Reinitializing capture: the output layout changed, absolute input maps onto all of it"sv;
             return capture_e::reinit;
           }
         }
@@ -2180,8 +2176,9 @@ namespace platf {
       int img_offset_x;
       int img_offset_y;
 
-      // The Hyprland layout size this capture's touch port maps onto (0: not Hyprland's).
-      std::uint64_t hyprland_layout_at_start = 0;
+      // The session layout this capture's touch port maps onto (0: it couldn't be read).
+      std::uint64_t session_layout_at_start = 0;
+      bool session_layout_watched = false;
 
       int plane_id;
       int crtc_id;
@@ -2694,9 +2691,9 @@ namespace platf {
     return succeeded ? std::optional {std::move(reply)} : std::nullopt;
   }
 
-  // The machine host has no Wayland connection on Hyprland, so the session broker reports the
-  // layout. Enumeration runs often, so a reply serves for two seconds. Called under display_mutex.
-  static std::optional<linux_display::layout::layout_t> hyprland_layout() {
+  // The machine host has no Wayland connection, so the session broker reports the layout.
+  // Enumeration runs often, so a reply serves for two seconds. Called under display_mutex.
+  static std::optional<linux_display::layout::layout_t> session_layout() {
     using namespace std::chrono_literals;
     static std::optional<linux_display::layout::layout_t> cached;
     static std::chrono::steady_clock::time_point cached_at;
@@ -2710,7 +2707,7 @@ namespace platf {
       layout = linux_display::layout::parse(*reply);
     }
     if (!layout && !warned) {
-      BOOST_LOG(warning) << "Couldn't read the Hyprland output layout; absolute mouse and touch input may land in the wrong place"sv;
+      BOOST_LOG(warning) << "Couldn't read the session's output layout; absolute mouse and touch input may land in the wrong place"sv;
     }
     warned = !layout;
     cached = std::move(layout);
@@ -2719,12 +2716,13 @@ namespace platf {
     return cached;
   }
 
-  // Hyprland adds and removes outputs while a capture runs (the Frametop windows instance's FT-W
-  // outputs, KMS can't see them), and absolute input maps onto the whole layout. This re-reads the
-  // layout every two seconds, off the capture threads (the broker query can take up to a second);
-  // a capture whose layout changed size restarts (display_t::refresh). Its query refreshes
-  // hyprland_layout's cache, so the restarted capture's enumeration sees the same size.
-  static void watch_hyprland_layout() {
+  // Outputs come, go and move while a capture runs (another stream's virtual display, the user
+  // rearranging monitors, Hyprland's FT-W outputs that KMS can't see), and absolute input maps onto
+  // the whole layout. This re-reads the layout every two seconds, off the capture threads (the
+  // broker query can take up to a second); a capture whose layout changed restarts
+  // (display_t::refresh). Its query refreshes session_layout's cache, so the restarted capture's
+  // enumeration sees the same layout.
+  static void watch_session_layout() {
     static std::once_flag started;
     std::call_once(started, [] {
       std::thread([] {
@@ -2733,19 +2731,20 @@ namespace platf {
           std::optional<linux_display::layout::layout_t> layout;
           {
             std::lock_guard lock {kms::display_mutex};
-            layout = hyprland_layout();
+            layout = session_layout();
           }
-          kms::hyprland_layout_size_now = layout ? kms::pack_size(layout->width, layout->height) : 0;
+          kms::session_layout_now = layout ? linux_display::layout::fingerprint(*layout) : 0;
           std::this_thread::sleep_for(2s);
         }
       }).detach();
     });
   }
 
-  // Place each KMS output where Hyprland lays it out, in the logical coordinates Hyprland maps
-  // absolute input onto. Returns the layout's bounding box when it was applied.
-  static std::optional<std::pair<int, int>> correlate_to_hyprland_layout(std::vector<kms::card_descriptor_t> &cds) {
-    const auto layout = hyprland_layout();
+  // Place each KMS output where the session's compositor lays it out, in the logical coordinates
+  // it maps absolute input onto. Returns the layout's bounding box when it was applied.
+  static std::optional<std::pair<int, int>> correlate_to_session_layout(std::vector<kms::card_descriptor_t> &cds) {
+    const auto layout = session_layout();
+    kms::session_layout = layout ? linux_display::layout::fingerprint(*layout) : 0;
     if (!layout) return std::nullopt;
     std::vector<linux_display::layout::capture_output_t<platf::touch_port_t>> capture_outputs;
     for (auto &card_descriptor : cds) {
@@ -2759,7 +2758,7 @@ namespace platf {
     static std::vector<std::string> logged_unplaced;
     if (unplaced != logged_unplaced) {
       for (const auto &name : unplaced) {
-        BOOST_LOG(warning) << "Couldn't place Hyprland output ["sv << name << "] on a unique, unrotated KMS output"sv;
+        BOOST_LOG(warning) << "Couldn't place session output ["sv << name << "] on a unique, unrotated KMS output"sv;
       }
       logged_unplaced = unplaced;
     }
@@ -2882,11 +2881,11 @@ namespace platf {
       });
     }
 
-    std::optional<std::pair<int, int>> hyprland_layout_size;
+    std::optional<std::pair<int, int>> session_layout_size;
     if (!wl::init()) {
       correlate_to_wayland(cds);
-    } else if (linux_display::hyprland_kms_session()) {
-      hyprland_layout_size = correlate_to_hyprland_layout(cds);
+    } else if (linux_display::machine_layout_session()) {
+      session_layout_size = correlate_to_session_layout(cds);
     }
 
     // Deduce the full virtual desktop size
@@ -2912,11 +2911,10 @@ namespace platf {
         kms::env_logical_width = std::max(kms::env_logical_width, (int) (monitor_descriptor.viewport.offset_x + monitor_descriptor.viewport.logical_width));
       }
     }
-    // Hyprland maps absolute input onto every output it lays out, including any KMS can't see.
-    if (hyprland_layout_size) {
-      std::tie(kms::env_logical_width, kms::env_logical_height) = *hyprland_layout_size;
+    // Compositors map absolute input onto every output they lay out, including any KMS can't see.
+    if (session_layout_size) {
+      std::tie(kms::env_logical_width, kms::env_logical_height) = *session_layout_size;
     }
-    kms::hyprland_layout_size = hyprland_layout_size ? kms::pack_size(hyprland_layout_size->first, hyprland_layout_size->second) : 0;
 
     BOOST_LOG(debug) << "Desktop resolution: "sv << kms::env_width << 'x' << kms::env_height;
 

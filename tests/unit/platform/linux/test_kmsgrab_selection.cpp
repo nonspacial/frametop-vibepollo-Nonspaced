@@ -454,6 +454,33 @@ TEST(OutputLayout, MovesTheLayoutToItsBoundingBoxOrigin) {
   EXPECT_EQ(layout->outputs[1], (platf::linux_display::layout::output_rect_t {"DP-2", 0, 0, 5120, 1440}));
 }
 
+TEST(OutputLayout, FingerprintFollowsEveryOutput) {
+  using namespace platf::linux_display::layout;
+  // KDE with scaled physical and virtual displays, as the observer reports them.
+  const auto layout = parse("L\tHDMI-A-1\t1920\t1271\t3072\t1728\nL\tDP-2\t0\t1497\t1920\t1080\n"
+                            "L\tVirtual-1\t4992\t1271\t2259\t1271\nL\tVirtual-2\t2328\t0\t2259\t1271\n");
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(layout->width, 7251);
+  EXPECT_EQ(layout->height, 2999);
+  EXPECT_NE(fingerprint(*layout), 0u);
+
+  auto reordered = *layout;
+  std::swap(reordered.outputs[0], reordered.outputs[3]);
+  EXPECT_EQ(fingerprint(reordered), fingerprint(*layout));
+
+  // Moved inside the same box, or swapped with another output: the size alone can't tell.
+  auto moved = *layout;
+  moved.outputs[3].x = 2000;
+  EXPECT_NE(fingerprint(moved), fingerprint(*layout));
+  auto renamed = *layout;
+  std::swap(renamed.outputs[2].name, renamed.outputs[3].name);
+  EXPECT_NE(fingerprint(renamed), fingerprint(*layout));
+  auto scaled = *layout;
+  scaled.outputs[3].width = 1920;
+  EXPECT_NE(fingerprint(scaled), fingerprint(*layout));
+  EXPECT_NE(fingerprint(layout_t {}), 0u);
+}
+
 TEST(OutputLayout, NormalizeMovesTheBoxToTheOrigin) {
   // A laptop panel below window outputs far to its right: the panel sets the box's left edge.
   using namespace platf::linux_display::layout;
