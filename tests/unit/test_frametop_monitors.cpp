@@ -74,6 +74,7 @@ namespace {
     std::set<std::string> ignored;  // says it took these and leaves them as they are
     std::function<void()> side_effect;  // runs as a write applies (the desktop moving something else too)
     bool normalise = false;  // moves the whole desktop to keep its top left at 0,0 (KWin)
+    bool kde_primary = false;  // keeps the primary as KScreen does (priority 1; an off primary hands it on)
 
     std::string apply(const std::vector<target_t> &targets, const inventory_t &) override {
       applied.push_back(targets);
@@ -93,6 +94,23 @@ namespace {
         if (t.on && !t.place.empty()) m.place = t.place;
         if (!t.on) m.place = json::object();
         if (!t.on && !follows.empty() && follows != t.id) get(follows).place = {{"x", 0}, {"y", 0}};
+        if (kde_primary) {
+          // As KScreen: priority 1 makes it the primary; the primary turned off hands it on.
+          const bool made = t.on && t.place.contains("priority") && t.place["priority"] == 1;
+          const bool lost = !t.on && m.primary;
+          if (made) {
+            for (auto &o : now.monitors) o.primary = o.id == t.id;
+          }
+          m.primary = made || (m.primary && t.on);
+          if (lost) {
+            for (auto &o : now.monitors) {
+              if (o.on && o.id != t.id) {
+                o.primary = true;
+                break;
+              }
+            }
+          }
+        }
       }
       if (normalise) {
         // As KWin: the whole desktop moved so its top left is at 0,0.
@@ -2157,9 +2175,10 @@ TEST_F(FrametopVrLayout, ASecondCompositionAfterANegativeYWriteKeepsOneFrame) {
   nodes[0].id = nodes[0].device_id = "A", nodes[0].physical = nodes[0].active = nodes[0].preexisting = true;
   nodes[1].id = "u2", nodes[1].label = "frametop-pc-2", nodes[1].active = true;
   const auto out = with_vr_layout(nodes, composed);
-  ASSERT_EQ(out.size(), 2u);
+  ASSERT_EQ(out.size(), 3u) << "A, the virtual monitor, and B (the whole desktop: not in this baseline)";
   EXPECT_EQ((std::pair {out[0].x, out[0].y}), (std::pair {0, 1271}));
   EXPECT_EQ((std::pair {out[1].x, out[1].y}), (std::pair {326, 0})) << "touching A, in the same frame";
+  EXPECT_EQ((std::pair {out[2].x, out[2].y}), (std::pair {2560, 1271}));
   // The same layout again: nothing to move (no write chasing KWin's shift).
   body.seq = 2;
   const auto writes = platform.applied.size();
@@ -2246,7 +2265,8 @@ TEST_F(FrametopVrLayout, AnUnplacedRealMonitorThroughAKdeShiftStaysWhereItIsLive
   nodes[0].id = nodes[0].device_id = "C", nodes[0].physical = nodes[0].active = nodes[0].preexisting = true;
   nodes[0].x = 5120, nodes[0].y = 0;  // the baseline cached at activation
   const auto out = with_vr_layout(nodes, composed);
-  ASSERT_EQ(out.size(), 1u);
+  ASSERT_GE(out.size(), 1u);
+  EXPECT_EQ(out[0].device_id, "C");
   EXPECT_EQ((json {{"x", out[0].x}, {"y", out[0].y}}), c_live);
 }
 
@@ -2278,4 +2298,91 @@ TEST_F(FrametopVrLayout, AMonitorMovedByHandInKdeIsKeptWithTheSwitchOff) {
   again.virtual_monitors["frametop-pc-2"] = {0, -1271};
   ASSERT_EQ(manager.set_vr_layout(again), "");
   EXPECT_EQ(at("B"), (json {{"x", 2560}, {"y", 300}})) << "not undone: no VR write moved it";
+}
+
+// --- Sol round 4 on #19 ---
+
+TEST_F(FrametopVrLayout, AReleaseAfterTheSwitchKeepsARealMonitorItsBaselineMissed) {
+  // B off in VR while a second virtual monitor connects (its baseline is taken then); the switch
+  // goes off and B comes back; that virtual monitor disconnects: the release's composition, from
+  // the baseline without B, still has B where it is, so B isn't turned off again.
+  auto v2 = monitor("Virtual-2", true);
+  v2.place = {{"x", 7000}, {"y", 0}};
+  platform.now.virtual_outputs.push_back(v2);
+  client_outputs["u3"] = "Virtual-2";
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");  // B off in VR
+  ASSERT_FALSE(platform.get("B").on);
+  using remote_display_topology::node_t;
+  std::vector<node_t> baseline(2);  // taken while B was off
+  baseline[0].id = baseline[0].device_id = "A", baseline[0].physical = baseline[0].active = baseline[0].preexisting = true;
+  baseline[1].id = "u2", baseline[1].label = "frametop-pc-2", baseline[1].active = true;
+  ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");  // the switch off: the plan let go
+  ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");
+  ASSERT_TRUE(platform.get("B").on) << "B is back";
+  const auto out = with_vr_layout(baseline, manager.vr_layout_in_force(), [this](const node_t &n) -> std::optional<std::string> {
+    const auto it = client_outputs.find(n.id);
+    return it == client_outputs.end() ? std::nullopt : std::optional<std::string> {it->second};
+  });
+  const auto b = std::find_if(out.begin(), out.end(), [](const node_t &n) {
+    return n.physical && n.device_id == "B";
+  });
+  ASSERT_NE(b, out.end()) << "B is in the composition, so the writer leaves it on";
+  EXPECT_EQ((std::pair {b->x, b->y}), (std::pair {2560, 0}));
+  const auto a = std::find_if(out.begin(), out.end(), [](const node_t &n) {
+    return n.physical && n.device_id == "A";
+  });
+  ASSERT_NE(a, out.end());
+  EXPECT_TRUE(a->primary) << "the primary stays the primary";
+}
+
+TEST_F(FrametopVrLayout, AVirtualMonitorTheLayoutDoesntNameKeepsItsLivePlace) {
+  // Virtual-2 (client u3) is still owned, its panel not placed: the layout doesn't name it. A
+  // composition (another virtual monitor made or released) leaves it where it is.
+  auto v2 = monitor("Virtual-2", true);
+  v2.place = {{"x", 7000}, {"y", 0}};
+  platform.now.virtual_outputs.push_back(v2);
+  client_outputs["u3"] = "Virtual-2";
+  auto manager = make();
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");
+  using remote_display_topology::node_t;
+  std::vector<node_t> nodes(3);
+  nodes[0].id = nodes[0].device_id = "A", nodes[0].physical = nodes[0].active = nodes[0].preexisting = true;
+  nodes[1].id = "u2", nodes[1].label = "frametop-pc-2", nodes[1].active = true;
+  nodes[2].id = "u3", nodes[2].label = "frametop-pc-3", nodes[2].active = true, nodes[2].x = 2560;  // composed: appended
+  const auto out = with_vr_layout(nodes, manager.vr_layout_in_force(), [this](const node_t &n) -> std::optional<std::string> {
+    const auto it = client_outputs.find(n.id);
+    return it == client_outputs.end() ? std::nullopt : std::optional<std::string> {it->second};
+  });
+  const auto v = std::find_if(out.begin(), out.end(), [](const node_t &n) {
+    return n.id == "u3";
+  });
+  ASSERT_NE(v, out.end());
+  EXPECT_EQ((std::pair {v->x, v->y}), (std::pair {7000, 0})) << "where it is live";
+  const auto named = std::find_if(out.begin(), out.end(), [](const node_t &n) {
+    return n.id == "u2";
+  });
+  EXPECT_EQ((std::pair {named->x, named->y}), (std::pair {326, -1271}));
+}
+
+TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
+  // The write turns A, the primary, off (KDE hands the primary to B) and doesn't check out: the
+  // rollback turns A on and makes it the primary again, and checks it is.
+  platform.kde_primary = true;
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  auto manager = make();
+  auto lease = manager.hold();
+  auto l = layout();
+  l.off = {"A"};
+  l.monitors.erase("A");
+  l.anchor.emplace("B", vr_point_t {0, 1595});
+  platform.ignored = {"Virtual-1"};
+  EXPECT_NE(manager.set_vr_layout(l), "");
+  EXPECT_TRUE(platform.get("A").on);
+  EXPECT_TRUE(platform.get("A").primary) << "the primary before the write, again";
+  EXPECT_FALSE(platform.get("B").primary);
 }

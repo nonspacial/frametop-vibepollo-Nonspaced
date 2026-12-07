@@ -29,7 +29,9 @@
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +65,10 @@ namespace frametop_monitors {
     /// The whole desktop (the manager's, for the composition): a real output it doesn't place is
     /// off now, so the composition leaves it out rather than turn it on.
     bool complete = false;
+    /// With `complete`: every active virtual output's place by its connector (live), and the
+    /// desktop's primary monitor now, which the composition keeps.
+    std::map<std::string, vr_point_t> virtual_outputs;
+    std::string primary;
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
@@ -169,10 +175,16 @@ namespace frametop_monitors {
   /// it says, as given (a real monitor only with real_monitors, and one off in it is left out, so
   /// the writer turns it off); a client node by its label, the client's name, at composing time.
   /// The rest keep their composed places. `layout` nullopt: as composed.
+  /// The connector a composition node is on now (a client's by its uuid, a stream's own by its
+  /// device id), or none: with_vr_layout's lookup for virtual nodes.
+  using node_output_fn = std::function<std::optional<std::string>(const remote_display_topology::node_t &)>;
+
   inline std::vector<remote_display_topology::node_t> with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes,
-                                                                     const std::optional<vr_layout_t> &layout) {
+                                                                     const std::optional<vr_layout_t> &layout,
+                                                                     const node_output_fn &output_of = {}) {
     if (!layout) return nodes;
     std::vector<remote_display_topology::node_t> out;
+    std::set<std::string> physical;
     for (auto node : nodes) {
       if (node.physical) {
         const auto &id = node.device_id.empty() ? node.id : node.device_id;
@@ -183,18 +195,40 @@ namespace frametop_monitors {
           } else if (layout->complete) {
             continue;  // off now: not turned on by a composition
           }
+          if (layout->complete) node.primary = id == layout->primary;
         } else if (layout->current) {
           // Where it is now (a switch-off put it back on its desk place), and only if it's on.
           const auto p = layout->current->find(id);
           if (p == layout->current->end()) continue;
           node.x = p->second.x, node.y = p->second.y;
         }
-      } else if (!node.preexisting) {
-        if (const auto p = layout->virtual_monitors.find(node.label); p != layout->virtual_monitors.end()) {
+        physical.insert(id);
+      } else {
+        // A virtual node: at its connector's live place (one the layout doesn't name keeps where it
+        // is), else by its client's name (one being made).
+        const auto output = output_of ? output_of(node) : std::nullopt;
+        if (const auto p = output ? layout->virtual_outputs.find(*output) : layout->virtual_outputs.end();
+            p != layout->virtual_outputs.end()) {
           node.x = p->second.x, node.y = p->second.y;
+        } else if (const auto q = node.preexisting ? layout->virtual_monitors.end() : layout->virtual_monitors.find(node.label);
+                   q != layout->virtual_monitors.end()) {
+          node.x = q->second.x, node.y = q->second.y;
         }
       }
       out.push_back(std::move(node));
+    }
+    if (layout->complete) {
+      // The whole desktop: an active real output a cached baseline doesn't have (one that was off
+      // when it was taken) is in the composition too, where it is, so it isn't turned off.
+      for (const auto &[id, p] : layout->monitors) {
+        if (physical.contains(id)) continue;
+        remote_display_topology::node_t node;
+        node.id = node.device_id = node.label = id;
+        node.physical = node.preexisting = node.active = true;
+        node.primary = id == layout->primary;
+        node.x = p.x, node.y = p.y;
+        out.push_back(std::move(node));
+      }
     }
     // Never none on: the composition without the real monitors it would turn off.
     if (std::none_of(out.begin(), out.end(), [](const auto &n) {

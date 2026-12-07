@@ -63,6 +63,9 @@ namespace frametop_monitors {
     std::string kept_on;
     /// The real outputs this layout moves or turns off as VR has them (switch on).
     std::set<std::string> vr_moved;
+    /// The monitor that must be the desktop's primary, when it's checked (a rollback's: the one
+    /// before the write); empty: not checked.
+    std::string primary;
   };
 
   /// A monitor's place in KDE's live coordinates, if it has one.
@@ -218,8 +221,9 @@ namespace frametop_monitors {
     return out;
   }
 
-  /// Whether `live` is the topology, up to one move of the whole desktop (KWin keeping its top
-  /// left at 0,0): every output it names on at its place (the anchor's shift applied) or off.
+/// Whether `live` is the topology, up to one move of the whole desktop (KWin keeping its top
+  /// left at 0,0): every output it names on at its place (the anchor's shift applied) or off, and
+  /// its primary (if it names one) the desktop's primary.
   /// *why names the first that isn't.
   inline bool vr_topology_holds(const vr_topology_t &topology, const inventory_t &live, std::string *why = nullptr) {
     using namespace vr_topology_detail;
@@ -244,6 +248,13 @@ namespace frametop_monitors {
       }
       if (!holds) {
         if (why) *why = id + " isn't as the VR layout has it";
+        return false;
+      }
+    }
+    if (!topology.primary.empty()) {
+      const auto *m = find_in(live.monitors, topology.primary);
+      if (!m || !m->primary) {
+        if (why) *why = topology.primary + " isn't the primary monitor";
         return false;
       }
     }

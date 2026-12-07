@@ -794,7 +794,8 @@ namespace frametop_monitors {
   }
 
   bool manager_t::restore_locked(const inventory_t &before) {
-    // Every output back as it was before the write: the whole topology, not only what it sent.
+    // Every output back as it was before the write: the whole topology, not only what it sent, with
+    // each one's whole place (scale, rotation, priority: which one is primary), not only where.
     const auto now = platform_.inventory();
     if (!now) {
       log("couldn't read the monitors to put them back as they were before the VR layout");
@@ -807,6 +808,7 @@ namespace frametop_monitors {
         if (m.on && !p) continue;
         was.outputs[m.id] = {m.on, p.value_or(vr_point_t {})};
         if (m.on && was.anchor.empty() && find(before.monitors, m.id)) was.anchor = m.id;
+        if (m.on && m.primary) was.primary = m.id;
       }
     }
     std::vector<target_t> back;
@@ -818,10 +820,11 @@ namespace frametop_monitors {
         if (m->on) back.push_back({id, false, std::nullopt, json::object()});
         continue;
       }
-      if (m->on && live_place(*m) == o.at) continue;
       const auto *b = find(before.monitors, id);
       if (!b) b = find(before.virtual_outputs, id);
-      back.push_back({id, true, m->on ? std::nullopt : b->mode, json {{"x", o.at.x}, {"y", o.at.y}}, m->on ? std::nullopt : b->scale});
+      const bool primary_lost = b->primary != m->primary;
+      if (m->on && live_place(*m) == o.at && !primary_lost) continue;
+      back.push_back({id, true, b->mode, b->place, b->scale});
     }
     if (!back.empty()) {
       if (const auto error = platform_.apply(back, *now); !error.empty()) {
@@ -958,17 +961,24 @@ namespace frametop_monitors {
       return vr_point_t {p.x + topology->offset.x, p.y + topology->offset.y};
     };
     for (const auto &[id, o] : topology->outputs) {
-      if (const auto client = topology->clients.find(id); client != topology->clients.end()) {
-        out.virtual_monitors[client->second] = live(o.at);
-      } else if (find(now->monitors, id)) {
+      if (find(now->monitors, id)) {
         if (o.on) {
           out.monitors[id] = live(o.at);
         } else {
           out.off.push_back(id);
         }
+      } else if (o.on) {
+        // Every active virtual output by its connector, named by the layout or not (one whose panel
+        // isn't placed keeps its live place), and by its client's name where the layout names it.
+        out.virtual_outputs[id] = live(o.at);
+        if (const auto client = topology->clients.find(id); client != topology->clients.end()) out.virtual_monitors[client->second] = live(o.at);
       }
     }
     for (const auto &[client, p] : topology->pending) out.virtual_monitors[client] = live(p);
+    // The primary as it is now, unless the topology turns it off (KDE gives it to another then).
+    for (const auto &m : now->monitors) {
+      if (m.primary && out.monitors.contains(m.id)) out.primary = m.id;
+    }
     return out;
   }
 

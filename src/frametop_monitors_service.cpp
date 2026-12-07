@@ -238,7 +238,13 @@ namespace frametop_monitors::service {
 
   std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes) {
     auto *manager = instance()->manager.get();
-    return manager ? with_vr_layout(nodes, manager->vr_layout_in_force()) : nodes;
+    if (!manager) return nodes;
+    // A virtual node's connector as it is now: a client's by its uuid, a stream's own by its device.
+    const auto hooks = current_host();
+    return with_vr_layout(nodes, manager->vr_layout_in_force(), [hooks](const remote_display_topology::node_t &node) -> std::optional<std::string> {
+      if (node.preexisting) return node.device_id.empty() ? std::nullopt : std::optional<std::string> {node.device_id};
+      return hooks.client_output ? hooks.client_output(node.id) : std::nullopt;
+    });
   }
 }  // namespace frametop_monitors::service
 
