@@ -362,6 +362,22 @@ TEST(FrametopMonitorsPlan, ValidateNeedsKnownMonitorsModesAndOneOn) {
   EXPECT_EQ(validate({{"A", {false, {}}}}, now, {monitor("B", true)}), "");
 }
 
+TEST(FrametopMonitorsPlan, ALiveVirtualOutputKeepsTheDesktopOnlyWhereAllowed) {
+  // Frametop #23 (Sol S12): every real monitor's panel hidden while a virtual monitor streams. With the
+  // VR layout in force (allowed), its live virtual output keeps the desktop on; else it doesn't count.
+  inventory_t now {{monitor("A", true, true), monitor("B", true)}, 1};
+  now.virtual_outputs = {monitor("Virtual-1", true)};
+  const plan_t all_off {{"A", {false, {}}}, {"B", {false, {}}}};
+  EXPECT_NE(validate(all_off, now), "");
+  EXPECT_EQ(validate(all_off, now, {}, true), "");
+  std::string kept;
+  EXPECT_EQ(plan_targets(all_off, now, {}, &kept, true).size(), 2u);
+  EXPECT_EQ(kept, "") << "nothing kept on";
+  now.virtual_outputs[0].on = false;
+  EXPECT_NE(validate(all_off, now, {}, true), "") << "none on: one real stays";
+  EXPECT_EQ(plan_targets(all_off, now, {}, &kept, true).size(), 1u);
+}
+
 TEST(FrametopMonitorsPlan, ParsesAScale) {
   std::string error;
   const auto plan = plan_from_json(json::parse(R"({"A":{"on":true,"scale":1.25},"B":{"on":false,"scale":2}})"), &error);
@@ -1891,6 +1907,16 @@ TEST(FrametopVrLayoutRoute, TheBodyAndItsRefusals) {
   EXPECT_EQ(l->virtual_monitors.at("frametop-pc-2"), (vr_point_t {4992, -1499}));
   EXPECT_EQ(l->off, std::vector<std::string> {"DP-2"});
   EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {}})"), &error)->real_monitors) << "absent: false";
+  EXPECT_FALSE(l->primary_named) << "absent: none named";
+  const auto named = vr_layout_from_json(json::parse(R"({"real_monitors": true, "monitors": {}, "primary": "frametop-pc-2"})"), &error);
+  ASSERT_TRUE(named) << error;
+  EXPECT_EQ(named->primary_named, "frametop-pc-2") << "Frametop #23: the primary it names";
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"monitors": {}, "primary": 1})"), &error));
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"monitors": {}, "primary": "A B"})"), &error));
+  const auto hidden = vr_layout_from_json(json::parse(R"({"real_monitors": true, "monitors": {}, "off": ["A", "B"], "hidden": ["A"]})"), &error);
+  ASSERT_TRUE(hidden) << error;
+  EXPECT_EQ(hidden->hidden, std::vector<std::string> {"A"}) << "Frametop #23: off because its panel's hidden";
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"monitors": {}, "off": ["A"], "hidden": ["B"]})"), &error)) << "only one it turns off";
   for (const auto *bad : {R"([])", R"({})", R"({"monitors": {"A": {"x": 1.5, "y": 0}}})", R"({"monitors": {"A": {"x": 0}}})",
                           R"({"monitors": {"A": {"x": 0, "y": 0}}, "off": ["A"]})", R"({"monitors": {}, "off": "A"})",
                           R"({"monitors": {"A B": {"x": 0, "y": 0}}})", R"({"virtual": {"v": {"x": 99999999, "y": 0}}})",
@@ -2526,6 +2552,55 @@ TEST_F(FrametopVrLayout, AVirtualMonitorTheLayoutDoesntNameKeepsItsLivePlace) {
     return n.id == "u2";
   });
   EXPECT_EQ((std::pair {named->x, named->y}), (std::pair {326, 0}));
+}
+
+TEST_F(FrametopVrLayout, TheNamedPrimaryIsMadeAndChecked) {
+  // Frametop #23 (Sol S3): its centre panel hidden, the panel standing in for it names its monitor as
+  // the primary, a real one or a virtual one by its client, and the write makes it KDE's primary and
+  // checks it; shown again, the centre panel's monitor is named, and is the primary again.
+  platform.kde_priorities = true;
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  platform.get("Virtual-1").place["priority"] = 3;
+  auto manager = make();
+  auto lease = manager.hold();
+  auto l = layout();
+  l.primary_named = "B";
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_TRUE(platform.get("B").primary);
+  EXPECT_FALSE(platform.get("A").primary);
+  l.primary_named = "frametop-pc-2";
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_TRUE(platform.get("Virtual-1").primary) << "a virtual monitor, by its client";
+  l.primary_named = "A";
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_TRUE(platform.get("A").primary) << "the centre panel's again";
+  const auto composed = manager.vr_layout_in_force();
+  ASSERT_TRUE(composed);
+  EXPECT_EQ(composed->primary, "A") << "the composition keeps it";
+}
+
+TEST_F(FrametopVrLayout, EveryRealMonitorOffWhileAVirtualOneIsOn) {
+  // Frametop #23 (Sol S12): both real monitors' panels hidden while the virtual monitor streams. The
+  // virtual output keeps the desktop on, so neither real one is kept on, the plan that says so is taken,
+  // and the frame goes by the virtual one.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  vr_layout_t l;
+  l.real_monitors = true;
+  l.off = {"A", "B"};
+  l.hidden = {"A", "B"};   // (their panels hidden: with none at all, #19 keeps one on, below)
+  l.virtual_monitors["frametop-pc-2"] = {0, 0};
+  l.clients["frametop-pc-2"] = "u2";
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_FALSE(platform.get("A").on);
+  EXPECT_FALSE(platform.get("B").on);
+  EXPECT_TRUE(platform.get("Virtual-1").on);
+  EXPECT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", false}}}, {"B", {{"on", false}}}}}, {"others_off", true}}), "");
+  ASSERT_EQ(manager.set_vr_layout(l), "") << "written again with no real monitor on";
+  EXPECT_FALSE(platform.get("A").on);
 }
 
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {

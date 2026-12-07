@@ -23,7 +23,11 @@
  *   moved by hand in KDE since stays where it is. Virtual outputs go where it says (placed against
  *   the desk record by Frametop).
  * - The desktop keeps a real monitor on: if the topology would turn every one off, the primary (else
- *   the first one on) stays on where it is (`kept_on`).
+ *   the first one on) stays on where it is (`kept_on`), unless a virtual output stays on and the real
+ *   monitors are off for hidden panels (the switch on, `hidden`: Frametop's #23, every real monitor's
+ *   panel hidden while a virtual monitor streams); with no real monitor's panel at all, one stays on.
+ * - The primary Frametop names (`primary_named`, with the switch on: a real monitor's id or a virtual
+ *   monitor's client) is the topology's `primary`, made KDE's and checked.
  * - Normalised: the frame goes onto the live desktop with the top left of all the outputs on at 0,0
  *   (`offset`), since KWin refuses an enabled output at a negative place and moves the whole
  *   desktop to keep its top left at 0,0. With the switch off the real monitors may be written then,
@@ -128,6 +132,15 @@ namespace frametop_monitors {
     for (const auto &[id, p] : anchors) {
       if (const auto live = on_at(find_in(in.live.monitors, id))) return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, id};
     }
+    // Every real monitor off (Frametop #23): a virtual monitor it places that's on ties the frame.
+    if (in.layout.real_monitors && !in.layout.hidden.empty() && in.output_of) {
+      for (const auto &[client, p] : in.layout.virtual_monitors) {
+        const auto output = in.output_of(client);
+        if (const auto live = output ? on_at(find_in(in.live.virtual_outputs, *output)) : std::nullopt) {
+          return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, *output};
+        }
+      }
+    }
     // No real monitor it places is on: the layout's top left at the primary's top right.
     const auto primary = std::find_if(in.live.monitors.begin(), in.live.monitors.end(), [](const monitor_t &m) {
       return m.on && m.primary && live_place(m);
@@ -207,12 +220,15 @@ namespace frametop_monitors {
     for (const auto &m : in.live.virtual_outputs) {
       if (const auto live = named.contains(m.id) ? std::nullopt : on_at(&m)) out.outputs[m.id] = {true, in_frame(*live)};
     }
-    // The desktop's last real monitor stays on where it is.
-    const bool real_on = std::any_of(in.live.monitors.begin(), in.live.monitors.end(), [&](const monitor_t &m) {
-      const auto o = out.outputs.find(m.id);
-      return o != out.outputs.end() && o->second.on;
-    });
-    if (!real_on) {
+    // The desktop's last real monitor stays on where it is, unless (the switch on) a virtual output
+    // stays on and keeps the desktop on (Frametop #23).
+    const auto stays_on = [&](const std::vector<monitor_t> &list) {
+      return std::any_of(list.begin(), list.end(), [&](const monitor_t &m) {
+        const auto o = out.outputs.find(m.id);
+        return o != out.outputs.end() && o->second.on;
+      });
+    };
+    if (!stays_on(in.live.monitors) && !(layout.real_monitors && !layout.hidden.empty() && stays_on(in.live.virtual_outputs))) {
       const auto keep = std::find_if(in.live.monitors.begin(), in.live.monitors.end(), [](const monitor_t &m) {
         return m.on && m.primary && live_place(m);
       });
@@ -224,6 +240,15 @@ namespace frametop_monitors {
         out.outputs[kept->id] = {true, in_frame(*live_place(*kept))};
         out.kept_on = kept->id;
       }
+    }
+    // The primary Frametop names, where it's on in this topology.
+    if (layout.real_monitors && layout.primary_named) {
+      const auto &name = *layout.primary_named;
+      std::string id = name;
+      for (const auto &[output, client] : out.clients) {
+        if (client == name) id = output;
+      }
+      if (const auto o = out.outputs.find(id); o != out.outputs.end() && o->second.on) out.primary = id;
     }
     // Normalised: KWin refuses an enabled output at a negative place (kde_output_management_v2's
     // apply: "Position of enabled output ... is negative"), and moves the whole desktop so its top
@@ -300,7 +325,7 @@ namespace frametop_monitors {
       }
     }
     if (!topology.primary.empty()) {
-      const auto *m = find_in(live.monitors, topology.primary);
+      const auto *m = monitor(topology.primary);
       if (!m || !m->primary) {
         if (why) *why = topology.primary + " isn't the primary monitor";
         return false;

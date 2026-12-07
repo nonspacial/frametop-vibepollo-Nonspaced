@@ -12,7 +12,9 @@
  *    "virtual":  {"frametop-pc-2": {"x": 4992, "y": 1499}, ...},  Frametop's virtual monitors, by client name
  *    "off": ["DP-2", ...],                                       real monitors off in the VR layout
  *    "seq": 1765...}                                             optional: an older one than the last is ignored
- *    "anchor": {"id": "HDMI-A-1", "x": 1920, "y": 1271}}          the real monitor its frame is anchored on
+ *    "anchor": {"id": "HDMI-A-1", "x": 1920, "y": 1271},          the real monitor its frame is anchored on
+ *    "primary": "HDMI-A-1",                                       optional: the primary (an id, or a virtual monitor's client)
+ *    "hidden": ["DP-2"]}                                          optional: those of `off` whose panels are hidden
  * Places are final, in KDE's logical units, in one frame: the anchor's place in it says where the
  * anchor is, and every place is written at the anchor's live place plus its difference from it,
  * so KDE moving the whole desktop to keep 0,0 never mixes frames. Without an anchor (or with it
@@ -72,6 +74,14 @@ namespace frametop_monitors {
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
+    /// The output Frametop names as the primary (#23: its centre panel's monitor, or while that's hidden
+    /// the one standing in for it), a real monitor's id or a virtual monitor's client name: made KDE's
+    /// primary and checked, with real_monitors. None: the primary stays as it is.
+    std::optional<std::string> primary_named;
+    /// Real monitors of `off` that are off because their panels are hidden (Frametop #23), not because
+    /// they have none: while one is, a live virtual output keeps the desktop on, and every real
+    /// monitor may be off.
+    std::vector<std::string> hidden;
   };
 
   /// The route's path, and the path its token must be scoped for: the monitors plan's. Frametop's
@@ -147,6 +157,13 @@ namespace frametop_monitors {
       }
       out.anchor.emplace(a["id"].get<std::string>(), vr_point_t {a["x"].get<int>(), a["y"].get<int>()});
     }
+    if (body.contains("primary")) {
+      if (!body["primary"].is_string() || !vr_layout_detail::name_ok(body["primary"].get<std::string>())) {
+        if (error) *error = "primary is a monitor's id or a client's name";
+        return std::nullopt;
+      }
+      out.primary_named = body["primary"].get<std::string>();
+    }
     if (body.contains("monitors") && !vr_layout_detail::points(body["monitors"], "monitors", out.monitors, error)) return std::nullopt;
     if (body.contains("virtual") && !vr_layout_detail::points(body["virtual"], "virtual", out.virtual_monitors, error)) return std::nullopt;
     if (body.contains("off")) {
@@ -160,6 +177,19 @@ namespace frametop_monitors {
           return std::nullopt;
         }
         out.off.push_back(id.get<std::string>());
+      }
+    }
+    if (body.contains("hidden")) {
+      if (!body["hidden"].is_array()) {
+        if (error) *error = "hidden is a list of monitor ids";
+        return std::nullopt;
+      }
+      for (const auto &id : body["hidden"]) {
+        if (!id.is_string() || std::find(out.off.begin(), out.off.end(), id.get<std::string>()) == out.off.end()) {
+          if (error) *error = "hidden lists monitors it turns off";
+          return std::nullopt;
+        }
+        out.hidden.push_back(id.get<std::string>());
       }
     }
     for (const auto &id : out.off) {

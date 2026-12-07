@@ -332,6 +332,8 @@ namespace frametop_monitors {
     void publish_locked();
     /// The VR layout is in force: the flag set, a session live and not ending.
     bool vr_in_force_locked() const;
+    /// Whether a live virtual output keeps the desktop on, every real monitor off (Frametop #23).
+    bool virtual_keeps_locked(const inventory_t &now) const;
     /// Writes vr_'s whole topology (vr_topology_locked) while the VR layout is in force, as one
     /// write, checked after against the whole topology; one that doesn't hold puts every output
     /// back as it was before it (restore_locked). False (last_error_) when it didn't take.
