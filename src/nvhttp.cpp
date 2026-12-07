@@ -841,7 +841,7 @@ namespace nvhttp {
           return platf::linux_private_display::remote_create_or_reclaim(client_uuid, mode);
         },
         .resolve_mode = platf::linux_private_display::remote_resolve_mode,
-        .resolve_layout_scale = platf::linux_private_display::remote_layout_scale,
+        .resolve_layout_scales = platf::linux_private_display::remote_resolve_layout_scales,
         .apply_composed_topology = platf::linux_private_display::remote_apply_composed_topology,
         .exact_target_has_current_mode_and_dxgi = platf::linux_private_display::remote_exact_capture_output,
         .remove_owned_display = platf::linux_private_display::remote_remove_owned_display,

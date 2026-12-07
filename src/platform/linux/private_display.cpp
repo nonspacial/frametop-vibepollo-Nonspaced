@@ -2042,26 +2042,30 @@ namespace platf::linux_private_display {
     }
   }
 
-  std::optional<double> remote_layout_scale(
-    const std::string &client_uuid,
-    const remote_display_topology::mode_t &mode
+  std::unordered_map<std::string, double> remote_resolve_layout_scales(
+    const std::vector<std::pair<std::string, remote_display_topology::mode_t>> &clients
   ) {
+    std::unordered_map<std::string, double> scales;
     const auto configuration = query_configuration();
     if (!configuration) {
-      return std::nullopt;
+      BOOST_LOG(warning) << "Linux Remote Monitor: KScreen could not be read to size client displays; "
+                         << "each keeps its last known scale for this layout.";
+      return scales;
     }
     auto &manager = state();
     std::lock_guard lock {manager.mutex};
-    const auto identity = client_reservation_identity(client_uuid);
-    const auto reservation = manager.reservations.find(identity);
-    if (reservation == manager.reservations.end()) {
-      return std::nullopt;
+    for (const auto &[client_uuid, mode] : clients) {
+      const auto identity = client_reservation_identity(client_uuid);
+      const auto reservation = manager.reservations.find(identity);
+      const auto *output = reservation == manager.reservations.end() ? nullptr : find_output(*configuration, reservation->second);
+      if (!output || !connected(*output)) {
+        BOOST_LOG(warning) << "Linux Remote Monitor: client '" << client_uuid
+                           << "' has no connected output to size; it keeps its last known scale for this layout.";
+        continue;
+      }
+      scales.emplace(client_uuid, owned_client_scale(manager, identity, output, mode));
     }
-    const auto *output = find_output(*configuration, reservation->second);
-    if (!output || !connected(*output)) {
-      return std::nullopt;
-    }
-    return owned_client_scale(manager, identity, output, mode);
+    return scales;
   }
 
   bool remote_apply_composed_topology(
@@ -2228,9 +2232,13 @@ namespace platf::linux_private_display {
         activate_arguments.push_back(prefix + "vrrpolicy.always");
         // The coordinator composed this output's logical footprint at
         // node.scale; applying any other scale would open a gap or overlap.
-        entry.scale = entry.node.scale ?
-                        *entry.node.scale :
-                        owned_client_scale(manager, entry.identity, find_output(*configuration, entry.name), entry.node.configured_mode);
+        if (entry.node.scale) {
+          entry.scale = *entry.node.scale;
+        } else {
+          entry.scale = owned_client_scale(manager, entry.identity, find_output(*configuration, entry.name), entry.node.configured_mode);
+          BOOST_LOG(warning) << "Linux Remote Monitor: " << entry.name << " was laid out without a known scale; "
+                             << "applying " << entry.scale << " may leave a gap beside it.";
+        }
         activate_arguments.push_back(prefix + "scale." + std::to_string(entry.scale));
         if (const auto *output = find_output(*configuration, entry.name); output_hdr_capable(output, entry.name)) {
           if (linux_hdr::requires_hdr_rearm(

@@ -5,7 +5,7 @@ import { apiGet, apiRequest, type ApiPayload } from '@/api/client';
 import { AppButton, InlineAlert, StatusBadge } from '@/components/ui';
 import { setDisplayArrangement, type DisplayEdge as Edge, type DisplayPlacement as Placement, type DisplayAnchorKind as AnchorKind } from '@/utils/displayPlacement';
 
-interface Node { id: string; label: string; kind: AnchorKind; active: boolean; primary: boolean; desired_position: { x: number; y: number }; mode: { width: number; height: number; refresh_hz: number } }
+interface Node { id: string; label: string; kind: AnchorKind; active: boolean; primary: boolean; desired_position: { x: number; y: number }; layout_size?: { width: number; height: number }; mode: { width: number; height: number; refresh_hz: number } }
 interface Response { layout: { version: number; placements: Record<string, Placement> }; nodes: Node[]; clients: Array<{ uuid: string; name: string; display_mode?: string }>; runtime?: Record<string, { lifecycle: string; ready: boolean; retryable: boolean; warning?: string; plaintext_rtsp_warning?: string }>; capacity?: { max: number; used: number }; warnings?: string[] }
 
 const props = withDefaults(defineProps<{ clientUuid?: string; compact?: boolean }>(), { clientUuid: '', compact: false });
@@ -20,6 +20,8 @@ const focusClients = computed(() => props.clientUuid ? knownClients.value.filter
 const selectedPlacement = computed<Placement | null>(() => selected.value ? draft.value[selected.value] ?? null : null);
 const headingId = computed(() => `display-topology-title-${(props.clientUuid || 'all').replace(/[^a-zA-Z0-9_-]/g, '-')}`);
 
+// Positions are desktop units; a scaled output covers its logical size, not its mode.
+function footprint(node: Node) { return node.layout_size ?? node.mode; }
 function pairedClientMode(displayMode?: string) {
   const match = displayMode?.match(/^(\d+)x(\d+)(?:@(\d+))?/i);
   return match ? { width: Number(match[1]), height: Number(match[2]), refresh_hz: Number(match[3] ?? 60) } : { width: 1920, height: 1080, refresh_hz: 60 };
@@ -27,7 +29,7 @@ function pairedClientMode(displayMode?: string) {
 const previewNodes = computed<Node[]>(() => {
   if (!data.value) return [];
   const nodes = structuredClone(toRaw(data.value.nodes ?? []));
-  let rightmost = nodes.reduce((edge, node) => Math.max(edge, node.desired_position.x + node.mode.width), 0);
+  let rightmost = nodes.reduce((edge, node) => Math.max(edge, node.desired_position.x + footprint(node).width), 0);
   for (const client of knownClients.value) {
     if (nodes.some((node) => node.id === client.uuid)) continue;
     const mode = pairedClientMode(client.display_mode);
@@ -47,12 +49,12 @@ const previewNodes = computed<Node[]>(() => {
     const anchor = byId.get(placement.anchor_id);
     if (anchor) {
       const gap = placement.gap_px || 0;
-      if (placement.edge === 'left') node.desired_position.x = anchor.desired_position.x - node.mode.width - gap;
-      if (placement.edge === 'right') node.desired_position.x = anchor.desired_position.x + anchor.mode.width + gap;
-      if (placement.edge === 'above') node.desired_position.y = anchor.desired_position.y - node.mode.height - gap;
-      if (placement.edge === 'below') node.desired_position.y = anchor.desired_position.y + anchor.mode.height + gap;
-      if (placement.edge === 'left' || placement.edge === 'right') node.desired_position.y = placement.alignment === 'start' ? anchor.desired_position.y : placement.alignment === 'end' ? anchor.desired_position.y + anchor.mode.height - node.mode.height : anchor.desired_position.y + (anchor.mode.height - node.mode.height) / 2;
-      if (placement.edge === 'above' || placement.edge === 'below') node.desired_position.x = placement.alignment === 'start' ? anchor.desired_position.x : placement.alignment === 'end' ? anchor.desired_position.x + anchor.mode.width - node.mode.width : anchor.desired_position.x + (anchor.mode.width - node.mode.width) / 2;
+      if (placement.edge === 'left') node.desired_position.x = anchor.desired_position.x - footprint(node).width - gap;
+      if (placement.edge === 'right') node.desired_position.x = anchor.desired_position.x + footprint(anchor).width + gap;
+      if (placement.edge === 'above') node.desired_position.y = anchor.desired_position.y - footprint(node).height - gap;
+      if (placement.edge === 'below') node.desired_position.y = anchor.desired_position.y + footprint(anchor).height + gap;
+      if (placement.edge === 'left' || placement.edge === 'right') node.desired_position.y = placement.alignment === 'start' ? anchor.desired_position.y : placement.alignment === 'end' ? anchor.desired_position.y + footprint(anchor).height - footprint(node).height : anchor.desired_position.y + (footprint(anchor).height - footprint(node).height) / 2;
+      if (placement.edge === 'above' || placement.edge === 'below') node.desired_position.x = placement.alignment === 'start' ? anchor.desired_position.x : placement.alignment === 'end' ? anchor.desired_position.x + footprint(anchor).width - footprint(node).width : anchor.desired_position.x + (footprint(anchor).width - footprint(node).width) / 2;
       node.primary = placement.primary;
     }
     visiting.delete(id); placed.add(id);
@@ -94,7 +96,7 @@ function rebuildDraft(response: Response) { data.value = response; draft.value =
 async function load() { error.value = ''; try { rebuildDraft(await apiGet<Response>('/api/clients/display-layout')); } catch { error.value = 'Unable to load the display layout.'; } }
 async function save() { if (validationError.value) return; saving.value = true; error.value = ''; try { const response = await apiRequest<Response>('/api/clients/display-layout', { method: 'PUT', json: { version: 1, placements: draft.value } as ApiPayload }); rebuildDraft(response); } catch { error.value = 'The layout was not saved. No active topology was changed.'; } finally { saving.value = false; } }
 function revert() { if (data.value) draft.value = structuredClone(toRaw(data.value.layout.placements ?? {})); }
-function scaled(node: Node) { const width = Math.max(80, Math.round(node.mode.width / 18)); const height = Math.max(50, Math.round(node.mode.height / 18)); return { width: `${width}px`, height: `${height}px`, transform: `translate(${18 + Math.round((node.desired_position.x - previewOrigin.value.x) / 18)}px, ${18 + Math.round((node.desired_position.y - previewOrigin.value.y) / 18)}px)` }; }
+function scaled(node: Node) { const width = Math.max(80, Math.round(footprint(node).width / 18)); const height = Math.max(50, Math.round(footprint(node).height / 18)); return { width: `${width}px`, height: `${height}px`, transform: `translate(${18 + Math.round((node.desired_position.x - previewOrigin.value.x) / 18)}px, ${18 + Math.round((node.desired_position.y - previewOrigin.value.y) / 18)}px)` }; }
 interface DragGesture { pointerId: number; clientId: string; startX: number; startY: number; moved: boolean; element: HTMLElement }
 let dragGesture: DragGesture | null = null;
 const dragThresholdPx = 5;
