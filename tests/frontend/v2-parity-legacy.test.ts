@@ -82,6 +82,52 @@ describe('legacy configuration behavior', () => {
     await windows.unmount();
   });
 
+  it('renders the Remote Monitor options on Windows and Linux and writes their real config models', async () => {
+    const labels: Record<string, string> = {
+      remote_monitor_mute_audio: 'Mute audio on Remote Monitor',
+      remote_monitor_disconnect_on_stream_end: 'Disconnect when the Remote Monitor stream ends',
+      remote_monitor_disconnect_on_client_disconnect: 'Disconnect with the client',
+      remote_monitor_terminate_on_first_request: 'Terminate on the first request',
+    };
+    const mountFor = (platform: string) => {
+      const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' }, platform);
+      const wrapper = mount(AudioVideo, {
+        global: {
+          plugins: plugins(pinia),
+          provide: { i18n: { t: (key: string) => key } },
+          stubs: {
+            PlatformLayout: false,
+            ConfigFieldRenderer: true,
+            AdapterNameSelector: true,
+            DisplayOutputSelector: true,
+            DisplayDeviceOptions: true,
+            DisplayModesSettings: true,
+            FrameLimiterStep: true,
+          },
+        },
+      });
+      return { store, wrapper };
+    };
+
+    for (const platform of ['linux', 'windows']) {
+      const { store, wrapper } = mountFor(platform);
+      expect(wrapper.text()).toContain('Remote Monitor options');
+      const checkboxes = wrapper.findAllComponents(NCheckbox);
+      for (const [key, label] of Object.entries(labels)) {
+        const checkbox = checkboxes.find((item) => item.text().includes(label));
+        expect(checkbox, `${platform}: ${key}`).toBeDefined();
+        expect(store.config[key]).toBe(false);
+        await checkbox!.vm.$emit('update:checked', true);
+        expect(store.config[key], `${platform}: ${key}`).toBe(true);
+      }
+      await wrapper.unmount();
+    }
+
+    const { wrapper: macos } = mountFor('macos');
+    expect(macos.text()).not.toContain('Remote Monitor options');
+    await macos.unmount();
+  });
+
   it('renders Linux limiter choices and connects provider and MangoHUD method controls to config', async () => {
     const { store, pinia } = setupConfig({
       frame_limiter_enable: true,
