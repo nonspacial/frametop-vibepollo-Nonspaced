@@ -93,7 +93,7 @@ namespace platf::hyprland_windows {
 
     std::optional<nlohmann::json> find_client(const std::string &address) {
       for (const auto &c : ask_json("clients")) {
-        if (c.value("address", "") == address) return c;
+        if (c.value("address", "") == address) return std::optional<nlohmann::json> {c};
       }
       return std::nullopt;
     }
@@ -106,7 +106,7 @@ namespace platf::hyprland_windows {
 
     std::optional<nlohmann::json> find_monitor(const std::string &name) {
       for (const auto &m : ask_json("monitors")) {
-        if (m.value("name", "") == name) return m;
+        if (m.value("name", "") == name) return std::optional<nlohmann::json> {m};
       }
       return std::nullopt;
     }
