@@ -1290,6 +1290,25 @@ static bool managed_focus_arguments_are_safe(int argc, char **argv) {
          parse_number(argv[6], 0, 1, &first);
 }
 
+/* Frametop's desk layout on KDE: KWin's windows listed ("list"), or moved back
+ * to their monitors ("move" and one word per window, at most 32). A word is a
+ * window id, connector names and integers; the worker parses it again and its
+ * KWin script gets it as JSON data, never as code. */
+static bool kwin_windows_arguments_are_safe(int argc, char **argv) {
+  if (argc == 3) return !strcmp(argv[2], "list");
+  if (argc < 4 || argc > 3 + 32 || strcmp(argv[2], "move")) return false;
+  for (int i = 3; i < argc; ++i) {
+    const size_t length = strlen(argv[i]);
+    if (!length || length > 256) return false;
+    for (size_t j = 0; j < length; ++j) {
+      const unsigned char c = (unsigned char) argv[i][j];
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '{' || c == '}' || c == '|' || c == '-' || c == '_')) return false;
+    }
+  }
+  return true;
+}
+
 static bool rtx_hdr_foreground_arguments_are_safe(int argc, char **argv) {
   unsigned long id = 0;
   if (argc != 4) return false;
@@ -1353,7 +1372,7 @@ static int execute_request(int argc, char **argv,
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_LAYOUT, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
     AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, AUDIO_MIC_SOURCE, CLIPBOARD, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
-    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
+    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, KWIN_WINDOWS, APP, APP_WAYLAND_HDR,
     HYPR_MONITORS, HYPR_MONITOR
   } operation;
   unsigned long first_number = 0, second_number = 0, third_number = 0;
@@ -1416,6 +1435,9 @@ static int execute_request(int argc, char **argv,
   else if (!strcmp(argv[1], "rtx-hdr-foreground") &&
            rtx_hdr_foreground_arguments_are_safe(argc, argv) &&
            !strcmp(identity->role, "desktop")) operation = RTX_HDR_FOREGROUND;
+  else if (!strcmp(argv[1], "kwin-windows") &&
+           kwin_windows_arguments_are_safe(argc, argv) &&
+           !strcmp(identity->role, "desktop")) operation = KWIN_WINDOWS;
   else if (!strcmp(argv[1], "provider-steam-scan") && argc == 2 && !strcmp(identity->role, "desktop")) operation = PROVIDER_STEAM_SCAN;
   else if (!strcmp(argv[1], "provider-lutris-scan") && argc == 2 && !strcmp(identity->role, "desktop")) operation = PROVIDER_LUTRIS_SCAN;
   else if (argc == 2 && !strcmp(identity->role, "desktop") &&
@@ -1623,6 +1645,16 @@ static int execute_request(int argc, char **argv,
       // ProtectHome=read-only in this broker namespace prevents creating it;
       // observe through the same supervised user boundary as managed focus.
       char *const arguments[] = {"/usr/libexec/vibeshine/vibepollo-app-focus", "--foreground", argv[2], argv[3], NULL};
+      return exec_user_service(identity, NULL, arguments, false, false, 0, NULL);
+    }
+    case KWIN_WINDOWS: {
+      // As the foreground query: the script is written in the desktop's runtime directory.
+      char *arguments[3 + 32 + 1];
+      size_t count = 0;
+      arguments[count++] = "/usr/libexec/vibeshine/vibepollo-app-focus";
+      arguments[count++] = "--kwin-windows";
+      for (int i = 2; i < argc; ++i) arguments[count++] = argv[i];
+      arguments[count] = NULL;
       return exec_user_service(identity, NULL, arguments, false, false, 0, NULL);
     }
     case LUTRIS:

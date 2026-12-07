@@ -38,17 +38,31 @@ namespace platf::frametop_monitors_kscreen {
     virtual std::string apply(const std::vector<std::string> &arguments) = 0;
   };
 
+  /// How this reaches KWin's windows: the window runner (frametop_kwin_windows.h), given {"list"}
+  /// or {"move", ARG...}; its answer, or nullopt when there was none.
+  struct windows_link_t {
+    virtual ~windows_link_t() = default;
+    virtual std::optional<nlohmann::json> run(const std::vector<std::string> &arguments) = 0;
+  };
+
   class platform_t final: public frametop_monitors::platform_t {
   public:
-    platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual);
+    platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
+               std::unique_ptr<windows_link_t> windows = nullptr);
     std::string backend() const override;
     std::optional<inventory_t> inventory() override;
     std::string apply(const std::vector<target_t> &targets, const inventory_t &now) override;
     /// KScreen's place is the whole of it (position, scale, rotation, priority).
     bool keeps_desk_layout() const override;
+    /// KWin's windows, through the window runner (none without one).
+    std::optional<std::vector<frametop_monitors::window_t>> windows() override;
+    /// At most frametop_kwin_windows::max_moves to a run. "" when every one was moved, else how many
+    /// weren't (not where they were read any more, or KWin didn't take it).
+    std::string move_windows(const std::vector<frametop_monitors::window_move_t> &moves) override;
 
   private:
     std::unique_ptr<link_t> link_;
+    std::unique_ptr<windows_link_t> windows_;
     std::function<bool(const std::string &)> is_virtual_;
   };
 }  // namespace platf::frametop_monitors_kscreen

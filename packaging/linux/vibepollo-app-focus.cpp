@@ -2,6 +2,7 @@
 #include "src/lutris_integration.h"
 #include "src/managed_app_focus.h"
 #include "managed_app_focus_kwin.h"
+#include "src/platform/linux/frametop_kwin_windows.h"
 #include "src/managed_app_focus_candidates.h"
 #include "src/steam_integration.h"
 #include "src/steam_process_tracker.h"
@@ -10,6 +11,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <gio/gio.h>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -23,11 +25,21 @@ namespace {
     cancelled = 1;
   }
 
+  bool focus_answer(const nlohmann::json &parsed) {
+    return parsed.is_object() && parsed.contains("focused") && parsed["focused"].is_boolean() &&
+           parsed.contains("windows") && parsed["windows"].is_array() &&
+           std::all_of(parsed["windows"].begin(), parsed["windows"].end(), [](const auto &window) { return window.is_string(); });
+  }
+
   // Every focus attempt is a short-lived script. Even abrupt worker teardown
-  // cannot leave a compositor timer that keeps stealing focus.
+  // cannot leave a compositor timer that keeps stealing focus. Frametop's
+  // window lists and moves (--kwin-windows) run the same way, with their own
+  // answer.
   class kwin_focus {
   public:
-    explicit kwin_focus(int timeout_ms = 1000): timeout_ms_(timeout_ms) {
+    explicit kwin_focus(int timeout_ms = 1000, std::function<bool(const nlohmann::json &)> accepts = focus_answer):
+        accepts_(std::move(accepts)),
+        timeout_ms_(timeout_ms) {
       bus_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
       if (!bus_) {
         return;
@@ -54,7 +66,18 @@ namespace {
     }
 
     nlohmann::json apply(const std::vector<std::uint64_t> &pids, const std::vector<std::string> &activate = {}) {
-      if (!registration_ || pids.empty() || cancelled) {
+      if (pids.empty()) {
+        return {};
+      }
+      return run([&](const std::string &destination) {
+        return managed_app_focus::kwin_script(pids, destination, activate);
+      }, std::min(500, timeout_ms_));
+    }
+
+    // Loads the script `make_script` writes for this bus name, runs it, and
+    // waits up to `wait_ms` for its answer; unloads it either way.
+    nlohmann::json run(const std::function<std::string(const std::string &destination)> &make_script, int wait_ms) {
+      if (!registration_ || cancelled) {
         return {};
       }
       const char *runtime = std::getenv("XDG_RUNTIME_DIR");
@@ -67,7 +90,7 @@ namespace {
         return {};
       }
       const std::string name = "vibepollo-focus-" + std::to_string(getpid());
-      const std::string script = managed_app_focus::kwin_script(pids, g_dbus_connection_get_unique_name(bus_), activate);
+      const std::string script = make_script(g_dbus_connection_get_unique_name(bus_));
       const bool written = write(fd, script.data(), script.size()) == static_cast<ssize_t>(script.size());
       close(fd);
       received_ = false;
@@ -82,7 +105,7 @@ namespace {
         const auto object = "/Scripting/Script" + std::to_string(id);
         if (auto *reply = call(object.c_str(), "org.kde.kwin.Script", "run", nullptr)) {
           g_variant_unref(reply);
-          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(500,timeout_ms_));
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
           while (!received_ && !cancelled && std::chrono::steady_clock::now() < deadline) {
             while (g_main_context_iteration(nullptr, false)) {}
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -102,9 +125,7 @@ namespace {
       const char *result = nullptr;
       g_variant_get(args, "(&s)", &result);
       auto parsed = nlohmann::json::parse(result ? result : "", nullptr, false);
-      if (parsed.is_object() && parsed.contains("focused") && parsed["focused"].is_boolean() &&
-          parsed.contains("windows") && parsed["windows"].is_array() &&
-          std::all_of(parsed["windows"].begin(), parsed["windows"].end(), [](const auto &window) { return window.is_string(); })) {
+      if (!parsed.is_discarded() && self.accepts_(parsed)) {
         self.result_ = std::move(parsed);
         self.received_ = true;
       }
@@ -126,6 +147,7 @@ namespace {
     guint registration_ = 0;
     bool received_ = false;
     nlohmann::json result_;
+    std::function<bool(const nlohmann::json &)> accepts_;
     int timeout_ms_;
   };
 
@@ -139,9 +161,41 @@ namespace {
     }
     return false;
   }
+
+  // Frametop's desk layout on KDE: "list" prints the windows ({"windows": [...]}),
+  // "move ARG..." moves each one still where its argument says it is and prints
+  // which were moved. Run as the desktop user (the broker's "kwin-windows").
+  int kwin_windows(int argc, char **argv) {
+    namespace kw = frametop_kwin_windows;
+    std::optional<std::vector<kw::window_move_t>> moves;
+    const std::string_view mode = argv[2];
+    if (mode == "list") {
+      if (argc != 3) return 2;
+    } else if (mode == "move") {
+      if (argc < 4 || static_cast<std::size_t>(argc - 3) > kw::max_moves) return 2;
+      moves.emplace();
+      for (int i = 3; i < argc; ++i) {
+        auto move = kw::parse_move(argv[i]);
+        if (!move) return 2;
+        moves->push_back(std::move(*move));
+      }
+    } else {
+      return 2;
+    }
+    kwin_focus kwin(2000, kw::script_answer);
+    const auto answer = kwin.run([&](const std::string &destination) {
+      return kw::script(moves, destination);
+    }, 2000);
+    if (!answer.is_object()) return 1;
+    std::cout << answer.dump() << '\n';
+    return 0;
+  }
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc >= 3 && std::string_view(argv[1]) == "--kwin-windows") {
+    return kwin_windows(argc, argv);
+  }
   if (argc == 4 && std::string_view(argv[1]) == "--foreground") {
     // This is a read-only query in the selected desktop identity. The dummy
     // candidate cannot activate anything: the script gets no activation list.

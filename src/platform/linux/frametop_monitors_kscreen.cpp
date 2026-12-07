@@ -4,6 +4,8 @@
  */
 #include "frametop_monitors_kscreen.h"
 
+#include "frametop_kwin_windows.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -170,9 +172,48 @@ namespace platf::frametop_monitors_kscreen {
     return on;
   }
 
-  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual):
+  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
+                         std::unique_ptr<windows_link_t> windows):
       link_ {std::move(link)},
+      windows_ {std::move(windows)},
       is_virtual_ {std::move(is_virtual)} {}
+
+  std::optional<std::vector<frametop_monitors::window_t>> platform_t::windows() {
+    if (!windows_) return std::nullopt;
+    const auto answer = windows_->run({"list"});
+    if (!answer || !frametop_kwin_windows::script_answer(*answer)) return std::nullopt;
+    return frametop_kwin_windows::windows_from_json(*answer);
+  }
+
+  std::string platform_t::move_windows(const std::vector<frametop_monitors::window_move_t> &moves) {
+    if (!windows_) return "KWin's windows can't be reached here";
+    std::size_t not_moved = 0;
+    std::vector<std::string> arguments {"move"};
+    const auto send = [&] {
+      if (arguments.size() == 1) return;
+      const auto asked = arguments.size() - 1;
+      const auto answer = windows_->run(arguments);
+      if (!answer || !frametop_kwin_windows::script_answer(*answer)) {
+        not_moved += asked;
+      } else {
+        not_moved += asked - std::min(asked, (*answer)["moved"].size());
+      }
+      arguments.resize(1);
+    };
+    for (const auto &m : moves) {
+      auto argument = frametop_kwin_windows::move_argument(m);
+      if (argument.empty()) {
+        ++not_moved;  // not a move the script can be given
+        continue;
+      }
+      arguments.push_back(std::move(argument));
+      if (arguments.size() - 1 == frametop_kwin_windows::max_moves) send();
+    }
+    send();
+    return not_moved ? std::to_string(not_moved) + " of " + std::to_string(moves.size()) +
+                         " weren't moved (not where they were read, or KWin didn't take it)" :
+                       std::string {};
+  }
 
   std::string platform_t::backend() const {
     return "kscreen";

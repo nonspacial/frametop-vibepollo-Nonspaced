@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Frametop's KWin window script (src/platform/linux/frametop_kwin_windows.h), run in node
+against a stand-in KWin workspace: what it lists, what it moves and what it leaves."""
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+JS = r'''
+const assert = require('assert'), vm = require('vm');
+const body = BODY;
+// A stand-in for KWin 6: outputs with a geometry; windows whose frameGeometry reads as a copy and
+// whose output follows where they are put; sendClientToScreen fits a window to an output.
+function output(name, x, y, width, height) { return {name, geometry: {x, y, width, height}}; }
+function workspaceOf(outputs, windows, options = {}) {
+  return {
+    screens: outputs,
+    windowList: () => windows,
+    sendClientToScreen: (w, o) => { w._output = o; w._geometry = Object.assign({}, o.geometry); },
+  };
+}
+function window(id, out, x, y, width, height, extra = {}) {
+  const w = Object.assign({internalId: id, managed: true, deleted: false, normalWindow: true, dialog: false,
+                           utility: false, moveable: true, moveableAcrossScreens: true, fullScreen: false,
+                           maximizeMode: 0, tile: null}, extra);
+  w._output = out;
+  w._geometry = {x: out.geometry.x + x, y: out.geometry.y + y, width, height};
+  w._ignoreCopies = !!extra.ignoreCopies;
+  Object.defineProperty(w, 'output', {get: () => w._output});
+  Object.defineProperty(w, 'frameGeometry', {
+    get: () => Object.assign({_copy: true}, w._geometry),
+    set: (g) => {
+      if (w._ignoreCopies && g._copy) return;  // a KWin that doesn't take the gadget back
+      w._geometry = {x: g.x, y: g.y, width: g.width, height: g.height};
+      const cx = g.x + g.width / 2, cy = g.y + g.height / 2;
+      for (const o of w._outputs) {
+        const r = o.geometry;
+        if (cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height) w._output = o;
+      }
+    },
+  });
+  return w;
+}
+function run(request, outputs, windows) {
+  for (const w of windows) w._outputs = outputs;
+  const context = {workspace: workspaceOf(outputs, windows)};
+  vm.runInNewContext('var request=' + JSON.stringify(request) + body, context);
+  return JSON.parse(JSON.stringify(context.result));
+}
+function rel(w) {
+  return {output: w._output.name, x: w._geometry.x - w._output.geometry.x, y: w._geometry.y - w._output.geometry.y,
+          width: w._geometry.width, height: w._geometry.height};
+}
+
+const dp = output('DP-2', 0, 226, 1920, 1080), hdmi = output('HDMI-A-1', 1920, 0, 3072, 1728);
+const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000-8000-123456789abc}';
+
+// A list: managed normal windows, dialogs and utilities on an output, placed from its top left.
+{
+  const windows = [window(id1, hdmi, 200.4, 100, 1000, 700), window('{dock}', hdmi, 0, 0, 10, 10, {normalWindow: false, dock: true}),
+                   window('{gone}', hdmi, 0, 0, 10, 10, {deleted: true}), window('{popup}', hdmi, 0, 0, 10, 10, {managed: false}),
+                   window(id2, dp, 5, 6, 300, 200, {normalWindow: false, dialog: true})];
+  const result = run({}, [dp, hdmi], windows);
+  assert.deepStrictEqual(result.windows, [
+    {id: id1, output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700},
+    {id: id2, output: 'DP-2', x: 5, y: 6, width: 300, height: 200}]);
+  assert.deepStrictEqual(result.moved, []);
+}
+
+// A move: back onto DP-2 at its place there, only while it's where it was read.
+{
+  const w1 = window(id1, hdmi, 200, 100, 1000, 700), w2 = window(id2, hdmi, 50, 50, 400, 300);
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700}, to: {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700}},
+    {id: id2, from: {output: 'HDMI-A-1', x: 900, y: 50, width: 400, height: 300}, to: {output: 'DP-2', x: 0, y: 0, width: 400, height: 300}},
+    {id: '{missing}', from: {output: 'HDMI-A-1', x: 0, y: 0, width: 1, height: 1}, to: {output: 'DP-2', x: 0, y: 0, width: 1, height: 1}},
+  ]}, [dp, hdmi], [w1, w2]);
+  assert.deepStrictEqual(result.moved, [id1]);
+  assert.deepStrictEqual(result.skipped, [id2, '{missing}']);
+  assert.deepStrictEqual(rel(w1), {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700});
+  assert.deepStrictEqual(rel(w2), {output: 'HDMI-A-1', x: 50, y: 50, width: 400, height: 300}, 'moved by its user: left alone');
+}
+
+// A maximised window is sent to the output (KWin fits it there); an output that isn't there, or a
+// window that can't move between outputs, is skipped.
+{
+  const max = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
+  const fixed = window(id2, hdmi, 10, 10, 100, 100, {moveableAcrossScreens: false});
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id2, from: {output: 'HDMI-A-1', x: 10, y: 10, width: 100, height: 100}, to: {output: 'DP-2', x: 10, y: 10, width: 100, height: 100}},
+  ]}, [dp, hdmi], [max, fixed]);
+  assert.deepStrictEqual(result.moved, [id1]);
+  assert.strictEqual(max._output, dp);
+  assert.deepStrictEqual(result.skipped, [id2]);
+  const gone = run({moves: [
+    {id: id1, from: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}, to: {output: 'DP-9', x: 0, y: 0, width: 10, height: 10}},
+  ]}, [dp, hdmi], [max]);
+  assert.deepStrictEqual(gone.skipped, [id1]);
+}
+
+// A KWin that doesn't take the geometry back as read is given a plain one.
+{
+  const w1 = window(id1, hdmi, 200, 100, 1000, 700, {ignoreCopies: true});
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700}, to: {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700}},
+  ]}, [dp, hdmi], [w1]);
+  assert.deepStrictEqual(result.moved, [id1]);
+  assert.deepStrictEqual(rel(w1), {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700});
+}
+console.log('Frametop KWin window script: passed');
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--node', default='node')
+    parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[4])
+    args = parser.parse_args()
+    header = (args.repo / 'src/platform/linux/frametop_kwin_windows.h').read_text()
+    body = re.search(r'R"JS\((.*?)\)JS"', header, re.S).group(1)
+    body = body[:body.index('callDBus(')]
+    subprocess.run([args.node, '-e', JS.replace('BODY', json.dumps(body))], check=True)
+
+
+if __name__ == '__main__':
+    main()

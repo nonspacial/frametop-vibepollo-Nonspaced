@@ -93,6 +93,28 @@ int main(void) {
   identity_boundary_calls = 0;
   assert(execute_request(2, control, &identity, getgid()) == 126);
   assert(identity_boundary_calls == 1); // KWin actually reaches the inert edge.
+  // Frametop's desk layout on KDE: KWin's windows listed, or moved back, one
+  // checked word per window and at most 32; never on Hyprland.
+  char *list[] = {"broker", "kwin-windows", "list", NULL};
+  assert(kwin_windows_arguments_are_safe(3, list));
+  char *move[] = {"broker", "kwin-windows", "move", "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700", NULL};
+  assert(kwin_windows_arguments_are_safe(4, move));
+  const char *unsafe_words[] = {"", "x;rm -rf ~", "{id}|DP 2|0|0|1|1|DP-2|0|0|1|1", "$(id)", "a'b", "a\"b", "a.b", "a/b"};
+  for (size_t i = 0; i < sizeof(unsafe_words) / sizeof(unsafe_words[0]); ++i) {
+    char *unsafe[] = {"broker", "kwin-windows", "move", (char *) unsafe_words[i], NULL};
+    assert(!kwin_windows_arguments_are_safe(4, unsafe));
+  }
+  char *other[] = {"broker", "kwin-windows", "focus", NULL};
+  assert(!kwin_windows_arguments_are_safe(3, other));
+  char *list_and_more[] = {"broker", "kwin-windows", "list", "x", NULL};
+  assert(!kwin_windows_arguments_are_safe(4, list_and_more));
+  char *bare_move[] = {"broker", "kwin-windows", "move", NULL};
+  assert(!kwin_windows_arguments_are_safe(3, bare_move));
+  char *many[3 + 33 + 1] = {"broker", "kwin-windows", "move"};
+  for (int i = 3; i < 3 + 33; ++i) many[i] = "a";
+  assert(kwin_windows_arguments_are_safe(3 + 32, many));
+  assert(!kwin_windows_arguments_are_safe(3 + 33, many));
+  assert(!hyprland_request_supported(&identity, "kwin-windows"));
   puts("PASS: explicit Hyprland identity and broker operation boundary; X11 launches need the bound Xwayland display; KWin still requires Xauthority");
   return 0;
 }

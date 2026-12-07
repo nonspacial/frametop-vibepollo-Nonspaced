@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <gio/gio.h>
 #include <string_view>
 
@@ -22,6 +23,7 @@ namespace platf {
   namespace {
     using json = nlohmann::json;
     constexpr auto SESSION_EXEC = "/usr/libexec/vibeshine/vibepollo-session-exec";
+    constexpr auto WINDOW_RUNNER = "/usr/libexec/vibeshine/vibepollo-app-focus";
 
     bool host_virtual_output(const std::string &name) {
       const auto &listed = config::video.dd.virtual_display_outputs;
@@ -29,9 +31,11 @@ namespace platf {
              std::find(listed.begin(), listed.end(), name) != listed.end();
     }
 
-    // The session broker's answer to one request, within 5 s.
-    linux_private_display::helper_process::result_t broker(const std::vector<std::string> &arguments) {
-      std::vector<const gchar *> argv {SESSION_EXEC};
+    // The answer of `program` (the session broker's exec, or a helper in the user's own session) to
+    // one request, within 5 s.
+    linux_private_display::helper_process::result_t run_helper(const char *program, const std::vector<std::string> &arguments,
+                                                               bool machine) {
+      std::vector<const gchar *> argv {program};
       for (const auto &a : arguments) argv.push_back(a.c_str());
       argv.push_back(nullptr);
       GError *error = nullptr;
@@ -45,9 +49,13 @@ namespace platf {
         return result;
       }
       auto result = linux_private_display::helper_process::communicate_until(
-        process, std::chrono::steady_clock::now() + std::chrono::seconds {5}, true);
+        process, std::chrono::steady_clock::now() + std::chrono::seconds {5}, machine);
       g_object_unref(process);
       return result;
+    }
+
+    linux_private_display::helper_process::result_t broker(const std::vector<std::string> &arguments) {
+      return run_helper(SESSION_EXEC, arguments, true);
     }
 
     std::string trimmed(std::string text) {
@@ -94,6 +102,22 @@ namespace platf {
       }
     };
 
+    // KWin's windows through the window runner, in the desktop session: through the session broker
+    // for the machine service, else run directly (the host is the user's own).
+    class kwin_windows_t final: public frametop_monitors_kscreen::windows_link_t {
+    public:
+      std::optional<json> run(const std::vector<std::string> &arguments) override {
+        const bool machine = std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr;
+        std::vector<std::string> request {machine ? "kwin-windows" : "--kwin-windows"};
+        request.insert(request.end(), arguments.begin(), arguments.end());
+        const auto result = run_helper(machine ? SESSION_EXEC : WINDOW_RUNNER, request, machine);
+        if (!result.success) return std::nullopt;
+        auto parsed = json::parse(result.stdout_text, nullptr, false);
+        if (parsed.is_discarded()) return std::nullopt;
+        return parsed;
+      }
+    };
+
     class kscreen_t final: public frametop_monitors_kscreen::link_t {
     public:
       std::optional<json> query() override {
@@ -114,7 +138,8 @@ namespace platf {
       return std::make_unique<frametop_monitors_hyprland::platform_t>(std::make_unique<hypr_socket_t>(), host_virtual_output);
     }
     if (std::string_view {linux_display::backend().capabilities().backend_name} == "kscreen-vkms") {
-      return std::make_unique<frametop_monitors_kscreen::platform_t>(std::make_unique<kscreen_t>(), host_virtual_output);
+      return std::make_unique<frametop_monitors_kscreen::platform_t>(std::make_unique<kscreen_t>(), host_virtual_output,
+                                                                     std::make_unique<kwin_windows_t>());
     }
     return nullptr;
   }
