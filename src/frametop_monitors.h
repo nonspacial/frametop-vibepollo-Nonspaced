@@ -235,8 +235,9 @@ namespace frametop_monitors {
     std::string set_vr_layout(vr_layout_t layout, vr_taken_e *taken = nullptr);
 
     /// The VR layout the Remote Monitor composition takes while it's in force (with_vr_layout), as
-    /// it was last taken, and without real_monitors the real monitors where they are now
-    /// (`current`); nullopt while it isn't in force (no session, or its end began).
+    /// it was last taken, in KDE's live coordinates (its frame moved onto its anchor's live place),
+    /// and without real_monitors the real monitors where they are now (`current`); nullopt while
+    /// it isn't in force (no session, or its end began) or nothing places it.
     std::optional<vr_layout_t> vr_layout_in_force() const;
 
     /// For the tests: the clock pending_ttl is measured on.
@@ -308,6 +309,11 @@ namespace frametop_monitors {
     /// moved or turned off back as the desk layout has them; and its virtual monitors' places at
     /// the connectors their clients have now. False (last_error_) when it didn't take.
     bool write_vr_locked();
+    /// From the layout's frame to KDE's live coordinates: its anchor's live place less its place in
+    /// the frame (else another real monitor of the frame's that's on); nullopt: none is on.
+    std::optional<vr_point_t> frame_offset_locked(const vr_layout_t &layout, const inventory_t &now) const;
+    /// What vr_ says of each monitor, in its frame: on at a place, or off (nullopt).
+    std::map<std::string, std::optional<vr_point_t>> vr_expected_locked(const inventory_t &now) const;
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
 

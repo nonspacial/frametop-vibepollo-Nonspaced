@@ -12,9 +12,13 @@
  *    "virtual":  {"frametop-pc-2": {"x": 4992, "y": 1499}, ...},  Frametop's virtual monitors, by client name
  *    "off": ["DP-2", ...],                                       real monitors off in the VR layout
  *    "seq": 1765...}                                             optional: an older one than the last is ignored
- * Positions are absolute final places in KDE's logical units, written as given. `monitors` and `off`
- * are taken only with real_monitors true (absent: false); without it the real monitors stay where
- * they are and Frametop has placed its virtual monitors against them.
+ *    "anchor": {"id": "HDMI-A-1", "x": 1920, "y": 1271}}          the real monitor its frame is anchored on
+ * Places are final, in KDE's logical units, in one frame: the anchor's place in it says where the
+ * anchor is, and every place is written at the anchor's live place plus its difference from it,
+ * so KDE moving the whole desktop to keep 0,0 never mixes frames. Without an anchor (or with it
+ * off), another real monitor of the frame's anchors it: one of `monitors` (real_monitors), or of
+ * the recorded desk layout (else: Frametop placed the virtual monitors against it). `monitors` and
+ * `off` are taken only with real_monitors true (absent: false).
  */
 #pragma once
 
@@ -52,6 +56,10 @@ namespace frametop_monitors {
     /// Without real_monitors, the real monitors on now and where (the manager's, for the
     /// composition): it composes them there, not where its cached baseline has them.
     std::optional<std::map<std::string, vr_point_t>> current;
+    /// The real monitor its frame is anchored on, and its place in the frame. Every place in it is
+    /// in that frame: written at the anchor's live place plus the difference (KDE may move the
+    /// whole desktop to keep its top left at 0,0, which moves the anchor too).
+    std::optional<std::pair<std::string, vr_point_t>> anchor;
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
@@ -120,6 +128,15 @@ namespace frametop_monitors {
         return std::nullopt;
       }
       out.seq = body["seq"].get<std::uint64_t>();
+    }
+    if (body.contains("anchor")) {
+      const auto &a = body["anchor"];
+      if (!a.is_object() || !a.contains("id") || !a["id"].is_string() || !vr_layout_detail::name_ok(a["id"].get<std::string>()) ||
+          !a.contains("x") || !a["x"].is_number_integer() || !a.contains("y") || !a["y"].is_number_integer()) {
+        if (error) *error = "anchor is {\"id\", \"x\", \"y\"}";
+        return std::nullopt;
+      }
+      out.anchor.emplace(a["id"].get<std::string>(), vr_point_t {a["x"].get<int>(), a["y"].get<int>()});
     }
     if (body.contains("monitors") && !vr_layout_detail::points(body["monitors"], "monitors", out.monitors, error)) return std::nullopt;
     if (body.contains("virtual") && !vr_layout_detail::points(body["virtual"], "virtual", out.virtual_monitors, error)) return std::nullopt;

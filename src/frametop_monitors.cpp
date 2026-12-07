@@ -784,50 +784,55 @@ namespace frametop_monitors {
     return platform_.keeps_desk_layout() && desk_.has_value() && live_ && !ending_;
   }
 
-  bool manager_t::write_vr_locked() {
-    if (!vr_ || !vr_in_force_locked()) return true;
-    const auto now = platform_.inventory();
-    if (!now) {
-      last_error_ = "couldn't read the monitors to write the VR layout";
-      log(last_error_);
-      return false;
+  namespace {
+    std::optional<vr_point_t> place_of(const monitor_t &m) {
+      if (!m.place.is_object() || !m.place.contains("x") || !m.place["x"].is_number_integer() || !m.place.contains("y") ||
+          !m.place["y"].is_number_integer()) {
+        return std::nullopt;
+      }
+      return vr_point_t {m.place["x"].get<int>(), m.place["y"].get<int>()};
     }
-    // One transaction: every real monitor's place and whether it's on, and the virtual monitors'
-    // places, applied at once and checked after.
-    std::vector<target_t> targets;
-    std::set<std::string> touched;  // real monitors this layout has moved or turned off
-    const auto same_place = [](const monitor_t &m, int x, int y) {
-      return m.place.value("x", json {}) == json(x) && m.place.value("y", json {}) == json(y);
-    };
-    const auto place_at = [&](const monitor_t *m, int x, int y) {
-      if (!m || !m->on) return false;  // off (the plan's, or not there): nothing to place
-      if (!same_place(*m, x, y)) targets.push_back({m->id, true, std::nullopt, json {{"x", x}, {"y", y}}});
-      return true;
-    };
+  }  // namespace
+
+  std::optional<vr_point_t> manager_t::frame_offset_locked(const vr_layout_t &layout, const inventory_t &now) const {
+    // The layout's frame is anchored on a real monitor: its anchor, else (real_monitors) each real
+    // monitor it places, else each one on in the desk record (the frame Frametop placed against).
+    std::vector<std::pair<std::string, vr_point_t>> anchors;
+    if (layout.anchor) anchors.push_back(*layout.anchor);
+    if (layout.real_monitors) {
+      for (const auto &[id, p] : layout.monitors) anchors.emplace_back(id, p);
+    } else if (desk_) {
+      for (const auto &m : *desk_) {
+        if (const auto p = m.on ? place_of(m) : std::nullopt) anchors.emplace_back(m.id, *p);
+      }
+    }
+    for (const auto &[id, p] : anchors) {
+      const auto *m = find(now.monitors, id);
+      if (const auto live = m && m->on ? place_of(*m) : std::nullopt) return vr_point_t {live->x - p.x, live->y - p.y};
+    }
+    return std::nullopt;
+  }
+
+  std::map<std::string, std::optional<vr_point_t>> manager_t::vr_expected_locked(const inventory_t &now) const {
+    // Every monitor the layout says something about, in its frame: on there, or off (nullopt).
+    std::map<std::string, std::optional<vr_point_t>> out;
     if (vr_->real_monitors) {
       for (const auto &[id, p] : vr_->monitors) {
-        if (std::find(vr_->off.begin(), vr_->off.end(), id) == vr_->off.end() && place_at(find(now->monitors, id), p.x, p.y)) {
-          touched.insert(id);
-        }
+        if (const auto *m = find(now.monitors, id); m && m->on) out[id] = p;
       }
       for (const auto &id : vr_->off) {
-        const auto *m = find(now->monitors, id);
-        if (!m) continue;
-        touched.insert(id);
-        if (m->on) targets.push_back({id, false, std::nullopt, json::object()});
+        if (find(now.monitors, id)) out[id] = std::nullopt;
       }
     } else {
-      // Frametop doesn't control them (any more): each one a VR write moved or turned off goes
-      // back as the desk layout has it, the record's, never one read back.
-      for (const auto &id : vr_moved_) {
-        const auto *was = find(*desk_, id);
-        const auto *m = find(now->monitors, id);
-        if (!was || !m) continue;
-        if (!was->on) {
-          if (m->on) targets.push_back({id, false, std::nullopt, json::object()});
-        } else if (!m->on || !same_place(*m, was->place["x"].get<int>(), was->place["y"].get<int>())) {
-          targets.push_back({id, true, m->on ? std::nullopt : was->mode, json {{"x", was->place["x"]}, {"y", was->place["y"]}},
-                             m->on ? std::nullopt : was->scale});
+      // The real monitors on their desk places (the frame is the desk layout's): those a VR write
+      // moved go back there, the others are there.
+      for (const auto &m : *desk_) {
+        const auto *live = find(now.monitors, m.id);
+        if (!live || !(live->on || vr_moved_.contains(m.id))) continue;  // (one the plan has off stays the plan's)
+        if (!m.on) {
+          if (vr_moved_.contains(m.id)) out[m.id] = std::nullopt;
+        } else if (const auto p = place_of(m)) {
+          out[m.id] = *p;
         }
       }
     }
@@ -836,45 +841,92 @@ namespace frametop_monitors {
       // made since is placed by the composition (vr_layout_in_force), by the client's name.
       const auto client = vr_->clients.find(name);
       const auto output = client != vr_->clients.end() && host_.client_output ? host_.client_output(client->second) : std::nullopt;
-      if (output) place_at(find(now->virtual_outputs, *output), p.x, p.y);
+      if (const auto *m = output ? find(now.virtual_outputs, *output) : nullptr; m && m->on) out[*output] = p;
+    }
+    return out;
+  }
+
+  bool manager_t::write_vr_locked() {
+    if (!vr_ || !vr_in_force_locked()) return true;
+    const auto now = platform_.inventory();
+    if (!now) {
+      last_error_ = "couldn't read the monitors to write the VR layout";
+      log(last_error_);
+      return false;
+    }
+    const auto offset = frame_offset_locked(*vr_, *now);
+    if (!offset) {
+      last_error_ = "none of the real monitors it's placed by is on";
+      log("couldn't write the VR layout: " + last_error_);
+      return false;
+    }
+    const auto expected = vr_expected_locked(*now);
+    const auto monitor_of = [](const inventory_t &inv, const std::string &id) {
+      const auto *m = find(inv.monitors, id);
+      return m ? m : find(inv.virtual_outputs, id);
+    };
+    // One transaction: every place (in KDE's live coordinates: the frame moved onto its anchor's
+    // live place) and every monitor turned off, applied at once.
+    std::vector<target_t> targets;
+    for (const auto &[id, p] : expected) {
+      const auto *m = monitor_of(*now, id);
+      if (!p) {
+        if (m->on) targets.push_back({id, false, std::nullopt, json::object()});
+        continue;
+      }
+      const vr_point_t at {p->x + offset->x, p->y + offset->y};
+      if (m->on && place_of(*m) == at) continue;
+      target_t t {id, true, std::nullopt, json {{"x", at.x}, {"y", at.y}}};
+      if (!m->on) {  // (back on its desk place, as recorded)
+        if (const auto *was = find(*desk_, id)) t.mode = was->mode, t.scale = was->scale;
+      }
+      targets.push_back(std::move(t));
     }
     std::string kept;
     keep_one_on(targets, *now, &kept);
     if (!kept.empty()) log(kept + " stays on in the VR layout: the desktop needs one display");
     if (!targets.empty()) {
-      if (const auto error = platform_.apply(targets, *now); !error.empty()) {
-        last_error_ = error;
-        log("couldn't write the VR layout: " + error);
-        return false;
+      const auto error = platform_.apply(targets, *now);
+      // Checked: the whole topology it names, in its frame (KWin may have moved the whole desktop
+      // to keep its top left at 0,0: the anchor's live place says by how much).
+      std::string why = error;
+      const auto after = error.empty() ? platform_.inventory() : std::nullopt;
+      if (error.empty()) {
+        const auto moved = after ? frame_offset_locked(*vr_, *after) : std::nullopt;
+        if (!moved) why = "couldn't read the monitors after the write";
+        for (const auto &[id, p] : expected) {
+          if (!why.empty()) break;
+          const auto *m = monitor_of(*after, id);
+          const bool took = m && (p ? m->on && place_of(*m) == vr_point_t {p->x + moved->x, p->y + moved->y} : !m->on);
+          if (!took) why = id + " isn't as the VR layout has it after the write";
+        }
       }
-      // Checked: each monitor as the layout has it, or the write didn't take. KWin may move the
-      // whole desktop to keep its top left at 0,0, so the places are checked up to one shift.
-      const auto after = platform_.inventory();
-      std::optional<std::pair<int, int>> shift;
-      for (const auto &t : targets) {
-        const auto *m = after ? find(after->monitors, t.id) : nullptr;
-        if (!m) m = after ? find(after->virtual_outputs, t.id) : nullptr;
-        bool took = m && m->on == t.on;
-        if (took && t.on) {
-          const auto x = m->place.value("x", json {}), y = m->place.value("y", json {});
-          took = x.is_number_integer() && y.is_number_integer();
-          if (took) {
-            const std::pair d {x.get<int>() - t.place["x"].get<int>(), y.get<int>() - t.place["y"].get<int>()};
-            if (!shift) shift = d;
-            took = *shift == d;
+      if (!why.empty()) {
+        last_error_ = why;
+        log("the VR layout didn't take (" + why + "): the monitors go back as they were before it");
+        // The topology before the write, whatever of the write took.
+        std::vector<target_t> back;
+        for (const auto &t : targets) {
+          const auto *was = monitor_of(*now, t.id);
+          if (!was) continue;
+          if (!was->on) {
+            back.push_back({t.id, false, std::nullopt, json::object()});
+          } else if (const auto p = place_of(*was)) {
+            back.push_back({t.id, true, was->mode, json {{"x", p->x}, {"y", p->y}}, was->scale});
           }
         }
-        if (!took) {
-          last_error_ = after ? t.id + " isn't as the VR layout has it after the write" : "couldn't read the monitors after the write";
-          log("the VR layout didn't take: " + last_error_);
-          return false;
+        if (const auto e = back.empty() ? std::string {} : platform_.apply(back, *now); !e.empty()) {
+          log("couldn't put the monitors back as they were before it: " + e);
         }
+        return false;
       }
       log("wrote the VR layout (" + std::to_string(targets.size()) + " monitors changed" +
           (vr_->real_monitors ? "" : "; the real monitors keep their desk places") + ")");
     }
     if (vr_->real_monitors) {
-      vr_moved_.insert(touched.begin(), touched.end());
+      for (const auto &[id, p] : expected) {
+        if (find(now->monitors, id)) vr_moved_.insert(id);
+      }
     } else {
       vr_moved_.clear();
     }
@@ -909,16 +961,18 @@ namespace frametop_monitors {
     }
     layout.for_session = true;
     auto previous = std::exchange(vr_, std::move(layout));
-    // The plan first (it agrees with the off list), then the layout's places and off list as one
-    // checked write; either failing refuses it.
-    const bool plan_took = holders_ == 0 || apply_locked();
-    if (!plan_took || !write_vr_locked()) {
+    // Its places and off list as one checked write (undone if it doesn't take); only then the
+    // plan, which agrees with the off list, turns on what it now wants on, and those are placed.
+    if (!write_vr_locked()) {
       const auto why = "the VR layout couldn't be written: " + last_error_;
       // Refused, so it never happens later (a connect, the composition): the one before stands.
       vr_ = std::move(previous);
       vr_written_ = false;
-      if (holders_ > 0) apply_locked();
       return why;
+    }
+    if (holders_ > 0) {
+      if (!apply_locked()) log("the plan didn't take after the VR layout: " + last_error_);
+      if (!write_vr_locked()) log("a monitor the plan turned on isn't placed yet: " + last_error_);
     }
     if (vr_->seq) vr_seq_ = vr_->seq;
     if (taken) *taken = vr_taken_e::written;
@@ -928,17 +982,22 @@ namespace frametop_monitors {
   std::optional<vr_layout_t> manager_t::vr_layout_in_force() const {
     std::lock_guard lock {mutex_};
     if (!vr_ || !vr_in_force_locked()) return std::nullopt;
-    auto out = vr_;
-    if (!out->real_monitors) {
+    // In KDE's live coordinates: the frame moved onto its anchor's live place, read now (KWin may
+    // have moved the whole desktop since a write), so live places and the layout's never mix.
+    const auto now = platform_.inventory();
+    const auto offset = now ? frame_offset_locked(*vr_, *now) : std::nullopt;
+    if (!offset) return std::nullopt;  // nothing to place it by: as composed
+    auto out = *vr_;
+    for (auto *points : {&out.monitors, &out.virtual_monitors}) {
+      for (auto &[name, p] : *points) p.x += offset->x, p.y += offset->y;
+    }
+    out.anchor.reset();
+    if (!out.real_monitors) {
       // The real monitors as they are now (their desk places, once a switch-off restored them),
       // not as a composition's cached baseline has them.
-      if (const auto now = platform_.inventory()) {
-        out->current.emplace();
-        for (const auto &m : now->monitors) {
-          if (m.on && m.place.contains("x") && m.place["x"].is_number_integer() && m.place.contains("y") && m.place["y"].is_number_integer()) {
-            (*out->current)[m.id] = {m.place["x"].get<int>(), m.place["y"].get<int>()};
-          }
-        }
+      out.current.emplace();
+      for (const auto &m : now->monitors) {
+        if (const auto p = m.on ? place_of(m) : std::nullopt) (*out.current)[m.id] = *p;
       }
     }
     return out;
