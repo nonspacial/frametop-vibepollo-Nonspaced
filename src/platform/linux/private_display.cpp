@@ -170,15 +170,27 @@ namespace platf::linux_private_display {
       return result;
     }
 
-    command_result_t run_doctor(const std::vector<std::string> &arguments, const bool mutating = false) {
+    // `until`: when the helper's answer is given up on at the latest (a read-only query's own
+    // deadline, so a reply timer that starts late can't run past it); else helper_reply_timeout.
+    command_result_t run_doctor(const std::vector<std::string> &arguments, const bool mutating = false,
+                                const std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
       command_result_t result;
+      const auto reply_timeout = [&]() -> std::chrono::steady_clock::duration {
+        if (!until) return helper_reply_timeout;
+        return std::clamp<std::chrono::steady_clock::duration>(*until - std::chrono::steady_clock::now(),
+                                                               std::chrono::steady_clock::duration::zero(), helper_reply_timeout);
+      };
+      if (until && reply_timeout() <= std::chrono::steady_clock::duration::zero()) {
+        result.stderr_text = "the query's deadline has passed";
+        return result;
+      }
       auto target_mutation = mutating ? display_target::leases().begin_mutation() : display_target::registry_t::mutation_t {};
       if (mutating && !target_mutation) { result.stderr_text = "Exact target borrowers still hold display leases."; return result; }
       if (linux_display::hyprland_kms_session()) {
         result.stderr_text = "KScreen operations are unsupported by the Hyprland KMS backend";
         return result;
       }
-      if (!helper_budget_available(helper_reply_timeout)) {
+      if (!helper_budget_available(reply_timeout())) {
         result.stderr_text = "display helper fenced, restore superseded, or insufficient reply budget";
         return result;
       }
@@ -221,7 +233,7 @@ namespace platf::linux_private_display {
 
       // Revalidate after admission: a concurrent mutation may have fenced
       // helper completion, or the queued restore was superseded meanwhile.
-      if (!helper_budget_available(helper_reply_timeout)) {
+      if (!helper_budget_available(reply_timeout())) {
         result.stderr_text = "display helper admission superseded or fenced";
         return result;
       }
@@ -246,6 +258,7 @@ namespace platf::linux_private_display {
       }
 
       auto deadline = std::chrono::steady_clock::now() + helper_reply_timeout;
+      if (until) deadline = std::min(deadline, *until);
       result = helper_process::communicate_until(process, deadline, std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr);
       if (mutating && result.completion_unknown) {
         target_mutation.completion_unknown();
@@ -259,8 +272,8 @@ namespace platf::linux_private_display {
       return result;
     }
 
-    std::optional<json> query_configuration() {
-      const auto result = run_doctor({"-j"});
+    std::optional<json> query_configuration(const std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
+      const auto result = run_doctor({"-j"}, false, until);
       if (!result.success) {
         BOOST_LOG(warning) << "Linux private display: unable to query KScreen: " << result.stderr_text;
         return std::nullopt;
@@ -3472,6 +3485,10 @@ namespace platf::linux_private_display {
 
   std::optional<nlohmann::json> kscreen_configuration() {
     return query_configuration();
+  }
+
+  std::optional<nlohmann::json> kscreen_configuration(std::chrono::steady_clock::time_point deadline) {
+    return query_configuration(deadline);
   }
 
   std::string kscreen_apply(const std::vector<std::string> &arguments) {

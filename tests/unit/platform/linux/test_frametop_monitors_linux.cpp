@@ -6,6 +6,7 @@
 #include "../../../tests_common.h"
 
 #include "src/platform/linux/frametop_monitors_hyprland.h"
+#include "src/platform/linux/frametop_kwin_windows.h"
 #include "src/platform/linux/frametop_monitors_kscreen.h"
 
 #include <algorithm>
@@ -326,4 +327,176 @@ TEST(FrametopMonitorsKScreen, OwnsTheDeskLayoutAndWritesItsWholePlace) {
   EXPECT_TRUE(std::any_of(arguments.begin(), arguments.end(), [&](const std::string &a) {
     return a.starts_with("output." + was.id + ".scale.");
   }));
+}
+
+// --- #25: KWin's windows, through the window runner ---
+
+namespace {
+  namespace kw = frametop_kwin_windows;
+  using frametop_monitors::window_move_t;
+  using frametop_monitors::window_t;
+
+  const std::string id1 = "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}";
+  const std::string id2 = "{f00dcafe-0000-4000-8000-123456789abc}";
+
+  // The window runner as the platform reaches it: each request, and the answer it gives.
+  struct fake_runner_t: kscreen::windows_link_t {
+    std::vector<std::vector<std::string>> asked;
+    std::function<std::optional<json>(const std::vector<std::string> &)> answer;
+
+    std::optional<json> run(const std::vector<std::string> &arguments) override {
+      asked.push_back(arguments);
+      return answer ? answer(arguments) : std::nullopt;
+    }
+  };
+
+  // The platform with a fake runner; *runner stays the platform's.
+  kscreen::platform_t kde(fake_runner_t **runner) {
+    auto owned = std::make_unique<fake_runner_t>();
+    *runner = owned.get();
+    return kscreen::platform_t(nullptr, never_virtual, std::move(owned));
+  }
+}  // namespace
+
+TEST(FrametopKWinWindows, TheWindowsAreReadFromTheScriptsAnswer) {
+  fake_runner_t *r = nullptr;
+  auto platform = kde(&r);
+  auto &runner = *r;
+  runner.answer = [](const std::vector<std::string> &) {
+    return json {{"windows", {{{"id", id1}, {"output", "DP-2"}, {"x", 200}, {"y", 100}, {"width", 1000}, {"height", 700}},
+                              {{"id", "not-an-id"}, {"output", "DP-2"}, {"x", 0}, {"y", 0}, {"width", 10}, {"height", 10}},
+                              {{"id", id2}, {"output", "HDMI-A-1"}, {"x", -5}, {"y", 0}, {"width", 0}, {"height", 10}}}},
+                 {"moved", json::array()},
+                 {"skipped", json::array()}};
+  };
+  const auto windows = platform.windows();
+  ASSERT_TRUE(windows);
+  ASSERT_EQ(windows->size(), 1u) << "a window without a KWin id or without a size is left out";
+  EXPECT_TRUE(same_place((*windows)[0], window_t {id1, "DP-2", 200, 100, 1000, 700}));
+  EXPECT_EQ(runner.asked, (std::vector<std::vector<std::string>> {{"list"}}));
+  runner.answer = [](const std::vector<std::string> &) {
+    return json {{"focused", true}, {"windows", json::array()}};  // not the script's answer
+  };
+  EXPECT_FALSE(platform.windows());
+  runner.answer = nullptr;  // no answer (KWin, the broker or the runner not there)
+  EXPECT_FALSE(platform.windows());
+  EXPECT_FALSE(kscreen::platform_t(nullptr, never_virtual).windows()) << "no runner: no windows";
+}
+
+TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
+  const window_move_t move {{id1, "HDMI-A-1", 200, 100, 1000, 700}, {id1, "DP-2", -20, 30, 1000, 700}};
+  const auto word = kw::move_argument(move);
+  EXPECT_EQ(word, id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0|0|0");
+  const auto back = kw::parse_move(word);
+  ASSERT_TRUE(back);
+  EXPECT_TRUE(same_place(back->from, move.from));
+  EXPECT_TRUE(same_place(back->to, move.to));
+  // Each part of its state travels, for the script's own check.
+  auto state = move;
+  state.from.full_screen = true, state.from.maximize = 2, state.from.tiled = true;
+  EXPECT_EQ(kw::move_argument(state), id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|1|2|1");
+  const auto state_back = kw::parse_move(kw::move_argument(state));
+  ASSERT_TRUE(state_back);
+  EXPECT_TRUE(same_place(state_back->from, state.from));
+  state.from.maximize = 4;
+  EXPECT_EQ(kw::move_argument(state), "") << "not a maximise mode";
+  // Nothing but an id, connector names and integers is carried, on either side.
+  EXPECT_EQ(kw::move_argument({{id1, "DP-2'+x", 0, 0, 1, 1}, {id1, "DP-2", 0, 0, 1, 1}}), "");
+  EXPECT_EQ(kw::move_argument({{id1, "DP-2", 0, 0, 1, 1}, {id2, "DP-2", 0, 0, 1, 1}}), "") << "not the same window";
+  // Sol S7: each case has every field, so it's refused for its own reason.
+  const std::string good = "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0";
+  ASSERT_TRUE(kw::parse_move(good)) << "the base the cases below each change one thing of";
+  for (const auto *bad : {"{x}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0",  // not KWin's id
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP 2|0|0|1|1|0|0|0",  // not a connector
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|0|0|0|0",  // no height
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0x1|0|1|1|DP-2|0|0|1|1|0|0|0",  // not a number
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|2|0|0",  // full-screen 2
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|4|0",  // maximise mode 4
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|x"}) {  // tiled x
+    EXPECT_FALSE(kw::parse_move(bad)) << bad;
+  }
+  // Missing or extra fields.
+  for (const auto *bad : {"{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0|",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0|0",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1"}) {
+    EXPECT_FALSE(kw::parse_move(bad)) << bad;
+  }
+  // The script gets them as JSON data, in ASCII.
+  const auto script = kw::script(std::vector<window_move_t> {move}, ":1.42");
+  EXPECT_NE(script.find("\"to\":{\"full_screen\":false,\"height\":700,\"maximize\":0,\"output\":\"DP-2\",\"tiled\":false,\"width\":1000,\"x\":-20,\"y\":30}"), std::string::npos);
+  EXPECT_NE(script.find("callDBus(\":1.42\","), std::string::npos);
+  EXPECT_NE(kw::script(std::nullopt, ":1.42").find("var request={};"), std::string::npos) << "a list";
+}
+
+TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
+  fake_runner_t *r = nullptr;
+  auto platform = kde(&r);
+  auto &runner = *r;
+  const std::string not_where_read = "{00000027-0000-4000-8000-000000000000}";  // window 39
+  runner.answer = [&](const std::vector<std::string> &arguments) {
+    json moved = json::array(), skipped = json::array();
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+      const auto id = arguments[i].substr(0, 38);
+      (id == not_where_read ? skipped : moved).push_back(id);
+    }
+    return json {{"windows", json::array()}, {"moved", moved}, {"skipped", skipped}};
+  };
+  std::vector<window_move_t> moves;
+  for (int i = 0; i < 40; ++i) {
+    char id[40];
+    std::snprintf(id, sizeof id, "{%08x-0000-4000-8000-000000000000}", i);
+    moves.push_back({{id, "HDMI-A-1", i, 0, 100, 100}, {id, "DP-2", 0, i, 100, 100}});
+  }
+  moves.push_back({{id1, "HDMI-A-1", 0, 0, 100, 100}, {id1, "DP;2", 0, 0, 100, 100}});  // never sent
+  const auto done = platform.move_windows(moves);
+  ASSERT_EQ(runner.asked.size(), 2u);
+  EXPECT_EQ(runner.asked[0].size(), 33u);
+  EXPECT_EQ(runner.asked[0][0], "move");
+  EXPECT_EQ(runner.asked[1].size(), 9u);
+  EXPECT_EQ(done.moved.size(), 39u);
+  EXPECT_EQ(done.skipped, (std::vector<std::string> {id1, not_where_read})) << "never sent, then left by the script";
+  EXPECT_EQ(done.error, "");
+  runner.answer = [](const std::vector<std::string> &arguments) {
+    json moved = json::array();
+    for (std::size_t i = 1; i < arguments.size(); ++i) moved.push_back(arguments[i].substr(0, 38));
+    return json {{"windows", json::array()}, {"moved", moved}, {"skipped", json::array()}};
+  };
+  EXPECT_EQ(platform.move_windows({moves[0]}).moved.size(), 1u);
+  runner.answer = nullptr;  // no answer: neither moved nor left
+  const auto unanswered = platform.move_windows({moves[0]});
+  EXPECT_TRUE(unanswered.moved.empty() && unanswered.skipped.empty());
+  EXPECT_NE(unanswered.error, "");
+  EXPECT_NE(kscreen::platform_t(nullptr, never_virtual).move_windows({moves[0]}).error, "");
+}
+
+TEST(FrametopKWinWindows, AReadWithADeadlineGivesKScreensQueryThatDeadline) {
+  // Sol S4: the windows' wait passes its deadline to the query itself.
+  struct link_t: kscreen::link_t {
+    std::vector<std::optional<std::chrono::steady_clock::time_point>> asked;
+
+    std::optional<json> query() override {
+      asked.push_back(std::nullopt);
+      return json {{"outputs", json::array()}};
+    }
+
+    std::optional<json> query_until(std::chrono::steady_clock::time_point deadline) override {
+      asked.push_back(deadline);
+      return json {{"outputs", json::array()}};
+    }
+
+    std::string apply(const std::vector<std::string> &) override {
+      return {};
+    }
+  };
+
+  auto owned = std::make_unique<link_t>();
+  auto *link = owned.get();
+  kscreen::platform_t platform(std::move(owned), never_virtual);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {2750};
+  EXPECT_TRUE(platform.inventory_until(deadline));
+  EXPECT_TRUE(platform.inventory());
+  ASSERT_EQ(link->asked.size(), 2u);
+  EXPECT_EQ(link->asked[0], deadline);
+  EXPECT_FALSE(link->asked[1]);
 }

@@ -4,6 +4,8 @@
  */
 #include "frametop_monitors_kscreen.h"
 
+#include "frametop_kwin_windows.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -170,9 +172,49 @@ namespace platf::frametop_monitors_kscreen {
     return on;
   }
 
-  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual):
+  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
+                         std::unique_ptr<windows_link_t> windows):
       link_ {std::move(link)},
+      windows_ {std::move(windows)},
       is_virtual_ {std::move(is_virtual)} {}
+
+  std::optional<std::vector<frametop_monitors::window_t>> platform_t::windows() {
+    if (!windows_) return std::nullopt;
+    const auto answer = windows_->run({"list"});
+    if (!answer || !frametop_kwin_windows::script_answer(*answer)) return std::nullopt;
+    return frametop_kwin_windows::windows_from_json(*answer);
+  }
+
+  frametop_monitors::windows_moved_t platform_t::move_windows(const std::vector<frametop_monitors::window_move_t> &moves) {
+    frametop_monitors::windows_moved_t done;
+    if (!windows_) {
+      done.error = "KWin's windows can't be reached here";
+      return done;
+    }
+    std::vector<std::string> arguments {"move"};
+    const auto send = [&] {
+      if (arguments.size() == 1) return;
+      const auto answer = windows_->run(arguments);
+      arguments.resize(1);
+      if (!answer || !frametop_kwin_windows::script_answer(*answer)) {
+        done.error = "KWin's script didn't answer";
+        return;
+      }
+      for (const auto &id : (*answer)["moved"]) done.moved.push_back(id.get<std::string>());
+      for (const auto &id : (*answer)["skipped"]) done.skipped.push_back(id.get<std::string>());
+    };
+    for (const auto &m : moves) {
+      auto argument = frametop_kwin_windows::move_argument(m);
+      if (argument.empty()) {
+        done.skipped.push_back(m.from.id);  // not a move the script can be given
+        continue;
+      }
+      arguments.push_back(std::move(argument));
+      if (arguments.size() - 1 == frametop_kwin_windows::max_moves) send();
+    }
+    send();
+    return done;
+  }
 
   std::string platform_t::backend() const {
     return "kscreen";
@@ -184,6 +226,12 @@ namespace platf::frametop_monitors_kscreen {
 
   std::optional<inventory_t> platform_t::inventory() {
     const auto configuration = link_->query();
+    if (!configuration) return std::nullopt;
+    return parse_outputs(*configuration, is_virtual_);
+  }
+
+  std::optional<inventory_t> platform_t::inventory_until(std::chrono::steady_clock::time_point deadline) {
+    const auto configuration = link_->query_until(deadline);
     if (!configuration) return std::nullopt;
     return parse_outputs(*configuration, is_virtual_);
   }
