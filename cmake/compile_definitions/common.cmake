@@ -114,6 +114,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/frametop_monitors_layout.h"
         "${CMAKE_SOURCE_DIR}/src/frametop_monitors_service.h"
         "${CMAKE_SOURCE_DIR}/src/frametop_monitors_service.cpp"
+        "${CMAKE_SOURCE_DIR}/src/frametop_vr_layout.h"
         "${CMAKE_SOURCE_DIR}/src/frametop_together.h"
         "${CMAKE_SOURCE_DIR}/src/frametop_together_policy.h"
         "${CMAKE_SOURCE_DIR}/src/frametop_together_policy.cpp"

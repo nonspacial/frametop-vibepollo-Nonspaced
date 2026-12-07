@@ -89,6 +89,8 @@ namespace platf::linux_private_display {
   /** Identify an output backed by the managed kernel driver. */
   bool is_kernel_output(const std::string &output_name);
   std::optional<std::string> output_for_client(const std::string &client_uuid);
+  /** The scale a client's output had when last seen on (kept across restarts), if any. */
+  std::optional<double> retained_client_scale(const std::string &client_uuid);
 
   /** Queue topology restoration through the session helper; true means accepted. */
   bool revert();

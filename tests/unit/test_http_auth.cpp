@@ -1,4 +1,5 @@
 #include "src/http_auth.h"
+#include "src/frametop_vr_layout.h"
 
 #include <boost/property_tree/ptree.hpp>
 #include <chrono>
@@ -964,4 +965,31 @@ TEST_F(ApiTokenManagerTest, given_scopes_with_empty_methods_array_when_creating_
   const auto &token_info = tokens.at("test_hash");
   EXPECT_TRUE(token_info.path_methods.contains("/api/data"));
   EXPECT_TRUE(token_info.path_methods.at("/api/data").empty());
+}
+
+TEST_F(ApiTokenManagerTest, given_frametops_monitors_token_when_posting_its_vr_layout_then_its_scope_covers_it) {
+  // Given: the token Frametop makes for a host's displays (conf/ft_hostsignin.py's SCOPES)
+  EXPECT_CALL(*mock_deps, hash("frametop_token"))
+    .WillRepeatedly(Return("token_hash_ft"));
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> path_methods;
+  path_methods["/api/display-devices"] = {"GET"};
+  path_methods["/api/frametop/monitors"] = {"GET", "POST"};
+  InjectToken({"token_hash_ft", path_methods, "test_user", test_time});
+
+  // When & Then: the layout route is checked as the monitors plan's (confighttp's check_auth)
+  EXPECT_FALSE(manager->authenticate_token("frametop_token", "/api/frametop/layout", "POST")) << "not by its own path";
+  EXPECT_TRUE(manager->authenticate_token("frametop_token", frametop_monitors::scope_path("/api/frametop/layout"), "POST"));
+  // ... and never reaches the generic display-layout route
+  EXPECT_FALSE(manager->authenticate_token("frametop_token", frametop_monitors::scope_path("/api/clients/display-layout"), "PUT"));
+}
+
+TEST_F(ApiTokenManagerTest, given_a_token_without_the_monitors_scope_when_posting_a_vr_layout_then_it_is_refused) {
+  EXPECT_CALL(*mock_deps, hash("other_token"))
+    .WillRepeatedly(Return("token_hash_other"));
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> path_methods;
+  path_methods["/api/display-devices"] = {"GET"};
+  path_methods["/api/frametop/monitors"] = {"GET"};
+  InjectToken({"token_hash_other", path_methods, "test_user", test_time});
+  EXPECT_FALSE(manager->authenticate_token("other_token", frametop_monitors::scope_path("/api/frametop/layout"), "POST"))
+    << "reading the plan isn't writing the layout";
 }

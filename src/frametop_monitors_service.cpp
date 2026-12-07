@@ -185,6 +185,11 @@ namespace frametop_monitors::service {
     if (!manager) return {{"status", false}, {"error", "This host can't turn its monitors on or off."}};
     auto out = manager->state();
     out["status"] = true;
+    // Frametop's virtual monitors (KDE): which output each client keeps and the scale it takes,
+    // so Frametop works out their logical sizes for its VR layout.
+    if (const auto hooks = current_host(); hooks.frametop_clients && manager->keeps_desk_layout()) {
+      out["frametop_clients"] = hooks.frametop_clients();
+    }
     return out;
   }
 
@@ -192,6 +197,29 @@ namespace frametop_monitors::service {
     auto *manager = instance()->manager.get();
     if (!manager) return "This host can't turn its monitors on or off.";
     return manager->set_plan(body);
+  }
+
+  std::string set_vr_layout(const nlohmann::json &body) {
+    auto *manager = instance()->manager.get();
+    if (!manager) return "This host can't turn its monitors on or off.";
+    std::string error;
+    auto layout = vr_layout_from_json(body, &error);
+    if (!layout) return error;
+    // Each virtual monitor's output, without the manager's lock (the host takes its own).
+    if (const auto hooks = current_host(); hooks.frametop_clients && !layout->virtual_monitors.empty()) {
+      const auto clients = hooks.frametop_clients().value("clients", nlohmann::json::object());
+      for (const auto &[name, p] : layout->virtual_monitors) {
+        if (clients.contains(name) && clients[name].value("output", nlohmann::json {}).is_string()) {
+          layout->outputs[name] = clients[name]["output"].get<std::string>();
+        }
+      }
+    }
+    return manager->set_vr_layout(std::move(*layout));
+  }
+
+  std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes) {
+    auto *manager = instance()->manager.get();
+    return manager ? with_vr_layout(nodes, manager->vr_layout_in_force()) : nodes;
   }
 }  // namespace frametop_monitors::service
 

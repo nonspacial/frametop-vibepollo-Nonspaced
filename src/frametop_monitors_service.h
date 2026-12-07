@@ -64,4 +64,12 @@ namespace frametop_monitors::service {
 
   /// POST /api/frametop/monitors: "" when the plan was taken, else why not.
   std::string set_plan(const nlohmann::json &body);
+
+  /// POST /api/frametop/layout: Frametop's VR layout (frametop_vr_layout.h), its virtual monitors'
+  /// outputs looked up first. "" when taken, else why not.
+  std::string set_vr_layout(const nlohmann::json &body);
+
+  /// The Remote Monitor composition with Frametop's VR layout in force (with_vr_layout); as
+  /// composed while it isn't, or where there's no manager.
+  std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes);
 }  // namespace frametop_monitors::service

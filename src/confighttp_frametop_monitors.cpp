@@ -2,6 +2,7 @@
  * @file src/confighttp_frametop_monitors.cpp
  * @brief /api/frametop/monitors: the host's physical monitors and Frametop's plan for them
  *        (which are on, at what mode). The plan holds while Frametop streams a display of this host.
+ *        /api/frametop/layout: Frametop's VR layout of them, on KDE Plasma.
  */
 #include "confighttp.h"
 #include "frametop_monitors_service.h"
@@ -32,6 +33,22 @@ namespace confighttp {
     const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
     if (!body.is_object()) return bad_request(response, request, "the body must be a JSON object");
     if (const auto error = frametop_monitors::service::set_plan(body); !error.empty()) {
+      return bad_request(response, request, error);
+    }
+    send_response(response, frametop_monitors::service::state());
+  }
+
+  // Body: {"monitors": {"<id>": {"x", "y"}}, "virtual": {"<client name>": {"x", "y"}}, "off": ["<id>"]},
+  // Frametop's VR layout in KDE's logical units (frametop_vr_layout.h), written as given while it's
+  // in force, else kept for the next connect. Authorised as the plan is (frametop_monitors::scope_path):
+  // the token Frametop already has. Answers the state after it.
+  void postFrametopLayout(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) return;
+    std::stringstream ss;
+    ss << request->content.rdbuf();
+    const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
+    if (!body.is_object()) return bad_request(response, request, "the body must be a JSON object");
+    if (const auto error = frametop_monitors::service::set_vr_layout(body); !error.empty()) {
       return bad_request(response, request, error);
     }
     send_response(response, frametop_monitors::service::state());

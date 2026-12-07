@@ -52,6 +52,7 @@
 #include "confighttp.h"
 #include "crypto.h"
 #include "file_handler.h"
+#include "frametop_vr_layout.h"
 #include "globals.h"
 #include "http_auth.h"
 #include "httpcommon.h"
@@ -590,6 +591,7 @@ namespace confighttp {
   // Frametop's monitor plan (confighttp_frametop_monitors.cpp).
   void getFrametopMonitors(resp_https_t response, req_https_t request);
   void postFrametopMonitors(resp_https_t response, req_https_t request);
+  void postFrametopLayout(resp_https_t response, req_https_t request);
 
 #ifdef __linux__
   void getLutrisStatus(resp_https_t response, req_https_t request);
@@ -1074,7 +1076,8 @@ namespace confighttp {
         auth_header = "Session " + token;
       }
     }
-    return check_auth(address, auth_header, request->path, request->method);
+    // Frametop's layout route is authorised as its monitors plan is: the token it already has.
+    return check_auth(address, auth_header, frametop_monitors::scope_path(request->path), request->method);
   }
 
   /**
@@ -6654,6 +6657,7 @@ namespace confighttp {
     register_api_route("^/api/steam/launch$", "POST", postSteamLaunch);
     register_blocking_api_route("^/api/frametop/monitors$", "GET", getFrametopMonitors);
     register_blocking_api_route("^/api/frametop/monitors$", "POST", postFrametopMonitors);
+    register_blocking_api_route("^/api/frametop/layout$", "POST", postFrametopLayout);
 #if defined(__linux__) || defined(_WIN32)
     register_blocking_api_route("^/api/frametop/windows$", "GET", getFrametopWindows, &frametop_windows_pool);
     register_blocking_api_route("^/api/frametop/windows/apps$", "GET", getFrametopWindowApps, &frametop_windows_pool);

@@ -91,10 +91,8 @@ namespace platf::frametop_monitors_kscreen {
       const auto name = output.value("name", std::string {});
       if (!word(name)) continue;
       const bool on = output.value("enabled", false);
-      if (is_virtual && is_virtual(name)) {
-        out.other_outputs += on ? 1 : 0;
-        continue;
-      }
+      const bool virtual_output = is_virtual && is_virtual(name);
+      if (virtual_output) out.other_outputs += on ? 1 : 0;
       monitor_t monitor;
       monitor.id = name;
       monitor.name = name;
@@ -121,7 +119,9 @@ namespace platf::frametop_monitors_kscreen {
         if (scale > 0 && scale < 100) monitor.scale = scale;
         monitor.scales = {1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0};  // KDE takes any scale
       }
-      out.monitors.push_back(std::move(monitor));
+      // A virtual output isn't one of the monitors; Frametop's VR layout places it (its place,
+      // mode and scale give its logical size).
+      (virtual_output ? out.virtual_outputs : out.monitors).push_back(std::move(monitor));
     }
     return out;
   }

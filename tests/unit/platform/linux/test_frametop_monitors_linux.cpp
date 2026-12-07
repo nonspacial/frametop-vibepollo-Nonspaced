@@ -253,6 +253,28 @@ TEST(FrametopMonitorsKScreen, ListsConnectedMonitors) {
   EXPECT_FALSE(kscreen::parse_outputs(json::array(), never_virtual));
 }
 
+TEST(FrametopMonitorsKScreen, AVirtualOutputIsListedApartForTheVrLayout) {
+  auto config = kscreen_config();
+  config["outputs"][3]["pos"] = {{"x", 5120}, {"y", 0}};
+  config["outputs"][3]["scale"] = 1.7;
+  const auto now = kscreen::parse_outputs(config, [](const std::string &name) {
+    return name == "Virtual-1";
+  });
+  ASSERT_TRUE(now);
+  EXPECT_EQ(now->monitors.size(), 2u) << "not one of the monitors";
+  ASSERT_EQ(now->virtual_outputs.size(), 1u);
+  const auto &v = now->virtual_outputs[0];
+  EXPECT_EQ(v.id, "Virtual-1");
+  EXPECT_TRUE(v.on);
+  EXPECT_EQ(v.place["x"], 5120) << "its place, for Frametop's VR layout";
+  ASSERT_TRUE(v.scale);
+  EXPECT_DOUBLE_EQ(*v.scale, 1.7);
+  // Placed by a target of its own, as a real monitor is (kscreen-doctor's position).
+  std::string error;
+  EXPECT_EQ(kscreen::arguments_for({{"Virtual-1", true, std::nullopt, {{"x", 2886}, {"y", 0}}}}, config, &error),
+            (std::vector<std::string> {"output.Virtual-1.enable", "output.Virtual-1.position.2886,0"}));
+}
+
 TEST(FrametopMonitorsKScreen, ArgumentsPickTheModeIdAndPutOnFirst) {
   target_t off {"DP-1", false, std::nullopt, json::object()};
   target_t on {"HDMI-A-1", true, video_mode_t {1920, 1080, 60000}, json::object()};
