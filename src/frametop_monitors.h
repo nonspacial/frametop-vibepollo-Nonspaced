@@ -31,6 +31,16 @@
  * A step that doesn't complete keeps the record and the flag and tries again a grace later
  * (ending_ keeps the step it got to).
  *
+ * While the VR layout is in force (the flag set, a session live and not ending), Frametop's layout
+ * of the monitors (frametop_vr_layout.h, POST /api/frametop/layout) is written as given: the real
+ * monitors' places and which are off only when it says real_monitors (Frametop's "Let Frametop
+ * control ... displays"), else only its virtual monitors', and the real monitors a VR write moved
+ * go back to their desk places. One that comes outside a session waits for the next connect (for
+ * pending_ttl at most), written right after the desk layout is recorded; one whose write fails is
+ * refused and forgotten. Every write is under the manager's lock and only while the session is
+ * live, and put_back() ends the session under that lock before its first step: a VR layout write
+ * and the desk layout's restore never interleave.
+ *
  * The operating system's side is an interface (platform_t), so the component tests drive the
  * bookkeeping with a fake one; the store, the grace timer and the removal of the virtual
  * monitors are injected the same way.
@@ -38,6 +48,8 @@
 #pragma once
 
 #include "frametop_monitors_plan.h"
+#include "frametop_vr_layout.h"
+#include "frametop_vr_topology.h"
 
 #include <chrono>
 #include <cstdint>
@@ -45,7 +57,9 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace frametop_monitors {
@@ -118,6 +132,18 @@ namespace frametop_monitors {
       /// all are retired after. With the desk layout written first, a real monitor is there to
       /// take over as the output to capture.
       std::function<bool(const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs)> retire_outputs;
+      /// Not a session end's: Frametop's paired clients' Remote Monitors, for its VR layout:
+      /// {"scale_percent": the virtual display scale setting, "clients": {NAME: {"uuid", "output":
+      /// the connector it keeps or null, "retained_scale": the scale it had last or null}}}. The
+      /// service asks it without the manager's lock (it takes the pairing list's).
+      std::function<nlohmann::json()> frametop_clients;
+      /// The connector a paired client's Remote Monitor keeps now (by its uuid), or none. The manager
+      /// asks it under its lock at each VR write (it takes only the display reservations' lock).
+      std::function<std::optional<std::string>(const std::string &uuid)> client_output;
+      /// Not the manager's: the service runs a VR layout write inside the desktop's one write
+      /// boundary (frametop_write_boundary.h), before it takes the manager's lock; false when it
+      /// was still busy after a while (nothing ran).
+      std::function<bool(const std::function<void()> &write)> display_write;
     };
 
     /// After the last stream ends, the plan holds this long, so a reconnect doesn't flash the
@@ -194,6 +220,39 @@ namespace frametop_monitors {
     /// taken, else why not (nothing changed).
     std::string set_plan(const nlohmann::json &body);
 
+    /// What set_vr_layout did with a layout it took.
+    enum class vr_taken_e {
+      written,  ///< written now (the VR layout is in force)
+      pending,  ///< kept for the next connect (within pending_ttl)
+      stale,  ///< older than one taken already (its seq): ignored
+    };
+
+    /// A layout waiting for the next connect is dropped once it's this old: Frametop sends one just
+    /// before it connects, so an older one is another session's.
+    static constexpr std::chrono::milliseconds pending_ttl {std::chrono::minutes {2}};
+
+    /// Frametop's VR layout (POST /api/frametop/layout), each virtual monitor's paired client in
+    /// `clients`. Written now while the VR layout is in force, else kept for the next connect. ""
+    /// with *taken when taken, else why not: one whose write failed is not kept.
+    std::string set_vr_layout(vr_layout_t layout, vr_taken_e *taken = nullptr);
+
+    /// The VR layout the Remote Monitor composition takes while it's in force (with_vr_layout), as
+    /// it was last taken, in KDE's live coordinates (its frame moved onto its anchor's live place),
+    /// and without real_monitors the real monitors where they are now (`current`); nullopt while
+    /// it isn't in force (no session, or its end began) or nothing places it.
+    std::optional<vr_layout_t> vr_layout_in_force() const;
+
+    /// For the tests: the clock pending_ttl is measured on.
+    void set_clock(std::function<std::chrono::steady_clock::time_point()> clock);
+
+    /// How long a write's (or a rollback's) readback waits for KScreen to settle, asking again
+    /// every settle_step: turning a monitor off makes its query time out for a few seconds.
+    static constexpr std::chrono::milliseconds settle_time {std::chrono::seconds {8}};
+    static constexpr std::chrono::milliseconds settle_step {250};
+
+    /// For the tests: how a readback waits between asks (else it sleeps).
+    void set_pause(std::function<void(std::chrono::milliseconds)> pause);
+
     /// The monitors as they are, the plan, whether it applies now, and on KDE the desk layout:
     /// whether a restore of it is pending, at which step and why.
     nlohmann::json state();
@@ -218,7 +277,8 @@ namespace frametop_monitors {
     plan_t plan_for(const inventory_t &now, std::string *said = nullptr) const;
     /// Applies the plan to the monitors as they are now; snapshots them first. A monitor that
     /// didn't go into the size asked is put back as it was, and that size isn't asked of it again.
-    void apply_locked();
+    /// False when the desktop refused (or the monitors couldn't be read): last_error_ says why.
+    bool apply_locked();
     /// One pass of apply_locked; true when a monitor refused a size in it (now in refused_).
     bool apply_once_locked();
     /// Puts back every monitor this changed; false if some couldn't be (kept for later).
@@ -252,6 +312,19 @@ namespace frametop_monitors {
     void retry_locked(const std::string &why);
     /// Publishes refusal_locked() for launch_refusal().
     void publish_locked();
+    /// The VR layout is in force: the flag set, a session live and not ending.
+    bool vr_in_force_locked() const;
+    /// Writes vr_'s whole topology (vr_topology_locked) while the VR layout is in force, as one
+    /// write, checked after against the whole topology; one that doesn't hold puts every output
+    /// back as it was before it (restore_locked). False (last_error_) when it didn't take.
+    bool write_vr_locked();
+    /// vr_'s whole topology on the desktop as it is (frametop_vr_topology.h), or nullopt with *why.
+    std::optional<vr_topology_t> vr_topology_locked(const inventory_t &now, std::string *why = nullptr) const;
+    /// Every output back as `before` had it, checked after; false when it isn't (logged).
+    bool restore_locked(const inventory_t &before);
+    /// The monitors once `settled` holds for them, asked again every settle_step for settle_time;
+    /// else the last answer read (none: never read).
+    std::optional<inventory_t> read_settled_locked(const std::function<bool(const inventory_t &)> &settled);
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
 
@@ -300,6 +373,21 @@ namespace frametop_monitors {
     std::optional<ending_t> ending_;
     std::string ending_why_;  // why its last try didn't complete
     std::optional<std::uint64_t> recovery_ticket_;  // the host's start-up recovery, read once (start())
+    // Frametop's VR layout (set_vr_layout): in force, or waiting for the next connect since
+    // vr_received_; whether it's written; the real monitors a VR write moved (back to their desk
+    // places when it no longer controls them); the last seq taken.
+    std::optional<vr_layout_t> vr_;
+    std::chrono::steady_clock::time_point vr_received_ {};
+    bool vr_written_ = false;
+    std::set<std::string> vr_moved_;
+    std::optional<std::uint64_t> vr_seq_;
+    bool apply_failed_ = false;  // apply_locked()'s pass met a refusal
+    std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
+      return std::chrono::steady_clock::now();
+    };
+    std::function<void(std::chrono::milliseconds)> pause_ = [](std::chrono::milliseconds wait) {
+      std::this_thread::sleep_for(wait);
+    };
     // refusal_locked(), for launch_refusal(): 0 none, 1 the previous run, 2 the last end.
     std::atomic<int> admission_ {0};
   };

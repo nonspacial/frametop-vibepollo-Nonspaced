@@ -53,6 +53,8 @@
 #include "display_helper_integration.h"
 #include "file_handler.h"
 #include "frametop_monitors_service.h"
+#include "frametop_write_boundary.h"
+#include "display_target_lease.h"
 #include "globals.h"
 #include "hardware_metrics.h"
 #include "hdr_request_policy.h"
@@ -842,7 +844,10 @@ namespace nvhttp {
         },
         .resolve_mode = platf::linux_private_display::remote_resolve_mode,
         .resolve_layout_scales = platf::linux_private_display::remote_resolve_layout_scales,
-        .apply_composed_topology = platf::linux_private_display::remote_apply_composed_topology,
+        // While Frametop's VR layout is in force (KDE), its places, as given, over the composed ones.
+        .apply_composed_topology = [](const std::vector<remote_display_topology::node_t> &nodes) {
+          return platf::linux_private_display::remote_apply_composed_topology(frametop_monitors::service::composed_with_vr_layout(nodes));
+        },
         .exact_target_has_current_mode_and_dxgi = platf::linux_private_display::remote_exact_capture_output,
         .remove_owned_display = platf::linux_private_display::remote_remove_owned_display,
         .client_identity_capacity = [] {
@@ -7440,6 +7445,28 @@ launch_session->exact_target_hold.reset();
       return {};
     }
 
+    // Frametop's VR layout: each of its paired clients' Remote Monitor output and the scale it
+    // had last (frametop_monitors::manager_t::host_t::frametop_clients).
+    nlohmann::json frametop_clients() {
+      nlohmann::json clients = nlohmann::json::object();
+  #ifdef __linux__
+      std::vector<std::pair<std::string, std::string>> frametop;  // (name, uuid)
+      {
+        std::lock_guard lock {client_mutex};
+        for (const auto &named : client_root.named_devices) {
+          if (named && frametop_monitors::is_frametop_client(named->name)) frametop.emplace_back(named->name, named->uuid);
+        }
+      }
+      for (const auto &[name, uuid] : frametop) {
+        const auto output = platf::linux_private_display::output_for_client(uuid);
+        const auto retained = platf::linux_private_display::retained_client_scale(uuid);
+        clients[name] = {{"uuid", uuid}, {"output", output ? nlohmann::json(*output) : nlohmann::json(nullptr)},
+                         {"retained_scale", retained ? nlohmann::json(*retained) : nlohmann::json(nullptr)}};
+      }
+  #endif
+      return {{"scale_percent", config::video.dd.virtual_display_scale_percent}, {"clients", std::move(clients)}};
+    }
+
     // A Frametop launch (its client, or a frametopDisplay launch) while its last session's end
     // or a previous run's desk layout isn't settled: refused at once with a 503, before the
     // stream lifecycle gate those take. Nothing waits here; stock clients don't come here.
@@ -7486,6 +7513,22 @@ launch_session->exact_target_hold.reset();
       },
       .retired = frametop_outputs_retired,
       .retire_outputs = retire_frametop_outputs,
+      .frametop_clients = frametop_clients,
+      .client_output = [](const std::string &uuid) -> std::optional<std::string> {
+  #ifdef __linux__
+        return platf::linux_private_display::output_for_client(uuid);
+  #else
+        (void) uuid;
+        return std::nullopt;
+  #endif
+      },
+      .display_write = [](const std::function<void()> &write) {
+        // The display mutation lease a Remote Monitor's composition writes under: waited for, so a
+        // VR layout POST during an activation is applied once it's done (frametop_write_boundary.h).
+        return frametop_monitors::run_queued([] {
+          return display_target::leases().begin_mutation();
+        }, write, std::chrono::seconds {10}, std::chrono::milliseconds {25});
+      },
     });
   }
 

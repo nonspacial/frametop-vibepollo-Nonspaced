@@ -113,6 +113,10 @@ namespace frametop_monitors::service {
             const auto hooks = current_host();
             return !hooks.retire_outputs || hooks.retire_outputs(still_wanted, outputs);
           };
+          host.client_output = [](const std::string &uuid) -> std::optional<std::string> {
+            const auto hooks = current_host();
+            return hooks.client_output ? hooks.client_output(uuid) : std::nullopt;
+          };
           s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }
         return s;
@@ -185,6 +189,11 @@ namespace frametop_monitors::service {
     if (!manager) return {{"status", false}, {"error", "This host can't turn its monitors on or off."}};
     auto out = manager->state();
     out["status"] = true;
+    // Frametop's virtual monitors (KDE): which output each client keeps and the scale it takes,
+    // so Frametop works out their logical sizes for its VR layout.
+    if (const auto hooks = current_host(); hooks.frametop_clients && manager->keeps_desk_layout()) {
+      out["frametop_clients"] = hooks.frametop_clients();
+    }
     return out;
   }
 
@@ -192,6 +201,50 @@ namespace frametop_monitors::service {
     auto *manager = instance()->manager.get();
     if (!manager) return "This host can't turn its monitors on or off.";
     return manager->set_plan(body);
+  }
+
+  std::string set_vr_layout(const nlohmann::json &body, std::string *taken) {
+    auto *manager = instance()->manager.get();
+    if (!manager) return "This host can't turn its monitors on or off.";
+    std::string error;
+    auto layout = vr_layout_from_json(body, &error);
+    if (!layout) return error;
+    // Each virtual monitor's paired client, without the manager's lock (the pairing list's own);
+    // the connector it has is looked up at each write.
+    if (const auto hooks = current_host(); hooks.frametop_clients && !layout->virtual_monitors.empty()) {
+      const auto clients = hooks.frametop_clients().value("clients", nlohmann::json::object());
+      for (const auto &[name, p] : layout->virtual_monitors) {
+        if (clients.contains(name) && clients[name].value("uuid", nlohmann::json {}).is_string()) {
+          layout->clients[name] = clients[name]["uuid"].get<std::string>();
+        }
+      }
+    }
+    manager_t::vr_taken_e how = manager_t::vr_taken_e::written;
+    const auto write = [&] {
+      error = manager->set_vr_layout(std::move(*layout), &how);
+    };
+    // Inside the desktop's one write boundary, taken before the manager's lock: a Remote Monitor's
+    // composition writes under it too, so this waits for one under way and is applied after it.
+    if (const auto hooks = current_host(); hooks.display_write) {
+      if (!hooks.display_write(write)) return std::string {busy_prefix} + "the desktop's layout is being changed; try again";
+    } else {
+      write();
+    }
+    if (error.empty() && taken) {
+      *taken = how == manager_t::vr_taken_e::written ? "written" : how == manager_t::vr_taken_e::pending ? "pending" : "stale";
+    }
+    return error;
+  }
+
+  std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes) {
+    auto *manager = instance()->manager.get();
+    if (!manager) return nodes;
+    // A virtual node's connector as it is now: a client's by its uuid, a stream's own by its device.
+    const auto hooks = current_host();
+    return with_vr_layout(nodes, manager->vr_layout_in_force(), [hooks](const remote_display_topology::node_t &node) -> std::optional<std::string> {
+      if (node.preexisting) return node.device_id.empty() ? std::nullopt : std::optional<std::string> {node.device_id};
+      return hooks.client_output ? hooks.client_output(node.id) : std::nullopt;
+    });
   }
 }  // namespace frametop_monitors::service
 

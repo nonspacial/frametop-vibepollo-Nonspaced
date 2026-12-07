@@ -590,6 +590,7 @@ namespace confighttp {
   // Frametop's monitor plan (confighttp_frametop_monitors.cpp).
   void getFrametopMonitors(resp_https_t response, req_https_t request);
   void postFrametopMonitors(resp_https_t response, req_https_t request);
+  void postFrametopLayout(resp_https_t response, req_https_t request);
 
 #ifdef __linux__
   void getLutrisStatus(resp_https_t response, req_https_t request);
@@ -6495,6 +6496,11 @@ namespace confighttp {
     // others (a 5 s list, a window pull) mustn't wait behind it.
     thread_pool_util::ThreadPool frametop_windows_pool;
     frametop_windows_pool.start(1);
+    // Frametop's VR layout: its write waits its turn behind a virtual monitor's activation (up to
+    // 10 s, frametop_write_boundary.h), on a worker of its own, so the shared one (monitor plans,
+    // launches) never waits on it.
+    thread_pool_util::ThreadPool frametop_layout_pool;
+    frametop_layout_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6654,6 +6660,7 @@ namespace confighttp {
     register_api_route("^/api/steam/launch$", "POST", postSteamLaunch);
     register_blocking_api_route("^/api/frametop/monitors$", "GET", getFrametopMonitors);
     register_blocking_api_route("^/api/frametop/monitors$", "POST", postFrametopMonitors);
+    register_blocking_api_route("^/api/frametop/layout$", "POST", postFrametopLayout, &frametop_layout_pool);
 #if defined(__linux__) || defined(_WIN32)
     register_blocking_api_route("^/api/frametop/windows$", "GET", getFrametopWindows, &frametop_windows_pool);
     register_blocking_api_route("^/api/frametop/windows/apps$", "GET", getFrametopWindowApps, &frametop_windows_pool);
@@ -6750,9 +6757,11 @@ namespace confighttp {
     blocking_route_pool.stop();
     metadata_route_pool.stop();
     frametop_windows_pool.stop();
+    frametop_layout_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
     frametop_windows_pool.join();
+    frametop_layout_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // std::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

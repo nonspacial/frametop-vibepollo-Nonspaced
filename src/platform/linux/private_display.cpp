@@ -2494,6 +2494,12 @@ namespace platf::linux_private_display {
     return reservation == manager.reservations.end() ? std::nullopt : std::make_optional(reservation->second);
   }
 
+  std::optional<double> retained_client_scale(const std::string &client_uuid) {
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    return retained_scale(manager, client_reservation_identity(client_uuid));
+  }
+
   static bool revert_locked(
     state_t &manager,
     restore_transaction::result_e *failure_result = nullptr,

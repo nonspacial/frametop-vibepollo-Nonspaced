@@ -57,6 +57,9 @@ namespace frametop_monitors {
     /// Active outputs that aren't physical monitors (virtual displays, window outputs). They
     /// don't count as a display kept on: each goes when its stream does.
     int other_outputs = 0;
+    /// Those outputs, connected, as monitors (on, mode, scale, place) where the platform lists
+    /// them (KScreen): Frametop's VR layout places its virtual monitors among the real ones.
+    std::vector<monitor_t> virtual_outputs;
   };
 
   /// What one monitor should be: on or off, and on, in `mode` and at `scale` (none: its own,
