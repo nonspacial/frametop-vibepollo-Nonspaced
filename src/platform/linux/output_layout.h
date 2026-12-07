@@ -72,6 +72,23 @@ namespace platf::linux_display::layout {
     return result;
   }
 
+  // A layout's identity, never 0: every output's name, place and size, in whatever order they came.
+  // On KWin a capture's touch port is wrong once any of them changes, even when the box stays the
+  // same (monitors rearranged by hand).
+  inline std::uint64_t fingerprint(const layout_t &layout) {
+    std::uint64_t sum = 0;
+    for (const auto &output : layout.outputs) {
+      std::uint64_t hash = 14695981039346656037ull;
+      const auto mix = [&hash](std::uint64_t value) {
+        hash = (hash ^ value) * 1099511628211ull;
+      };
+      for (const unsigned char character : output.name) mix(character);
+      for (const int value : {output.x, output.y, output.width, output.height}) mix(std::uint32_t(value));
+      sum += hash;
+    }
+    return sum ? sum : 1;
+  }
+
   // Where one output sits in the normalized layout, and the size of that layout's box.
   struct placement_t {
     int x = 0;

@@ -59,6 +59,7 @@ namespace fs = std::filesystem;
 namespace platf {
 
   static void watch_hyprland_layout();
+  static void watch_kwin_layout();
 
   namespace kms {
 
@@ -180,6 +181,11 @@ namespace platf {
     // absolute input onto, and the latest one watch_hyprland_layout read.
     static std::atomic<std::uint64_t> hyprland_layout_size {0};
     static std::atomic<std::uint64_t> hyprland_layout_size_now {0};
+
+    // KWin layout fingerprints (layout::fingerprint; 0: none): the layout the last enumeration
+    // mapped absolute input onto, and the latest one watch_kwin_layout read.
+    static std::atomic<std::uint64_t> kwin_layout {0};
+    static std::atomic<std::uint64_t> kwin_layout_now {0};
 
     inline std::uint64_t pack_size(int width, int height) {
       return (std::uint64_t(std::uint32_t(width)) << 32) | std::uint32_t(height);
@@ -970,6 +976,12 @@ namespace platf {
             if (this->hyprland_layout_at_start) {
               watch_hyprland_layout();
             }
+            this->kwin_layout_at_start = ::platf::kms::kwin_layout;
+            // (watched even when it couldn't be read yet: a virtual display may still be appearing)
+            this->kwin_layout_watched = linux_display::kwin_machine_session();
+            if (this->kwin_layout_watched) {
+              watch_kwin_layout();
+            }
 
             auto monitor = pos->crtc_to_monitor.find(plane->crtc_id);
             if (monitor != std::end(pos->crtc_to_monitor)) {
@@ -1388,6 +1400,16 @@ namespace platf {
         }
       }
 
+      // Absolute input maps onto KWin's whole layout: once an output comes, goes, moves or scales,
+      // this capture's touch port is wrong. The next one publishes the new layout.
+      bool kwin_layout_changed() {
+        if (!kwin_layout_watched) return false;
+        const auto now = kms::kwin_layout_now.load(std::memory_order_relaxed);
+        if (!now || now == kwin_layout_at_start) return false;
+        BOOST_LOG(info) << "Reinitializing capture: the KWin output layout changed, absolute input maps onto all of it"sv;
+        return true;
+      }
+
       inline capture_e refresh(egl::owned_surface_t &surface, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
         auto *sd = &surface.sd;
         // Absolute input maps onto Hyprland's whole layout: once it changes size (an output came
@@ -1400,6 +1422,7 @@ namespace platf {
             return capture_e::reinit;
           }
         }
+        if (kwin_layout_changed()) return capture_e::reinit;
         // Recheck current connector state before delivering any frame. This
         // also rejects metadata changes that reuse the original blob ID.
         if (!capture_source_unchanged()) {
@@ -1925,6 +1948,8 @@ namespace platf {
         bool *cursor
       ) {
         while (presentation_mode.event_capture_enabled()) {
+          // An idle KWin virtual display presents nothing, so refresh() can't be left to notice.
+          if (kwin_layout_changed()) return platf::capture_e::reinit;
           if (presentation_pending) {
             const auto decision_timestamp = std::chrono::steady_clock::now();
             const auto limiter_before = presentation_rate_limiter.diagnostic_state(decision_timestamp);
@@ -2182,6 +2207,9 @@ namespace platf {
 
       // The Hyprland layout size this capture's touch port maps onto (0: not Hyprland's).
       std::uint64_t hyprland_layout_at_start = 0;
+      // The KWin layout this capture's touch port maps onto (0: it couldn't be read), and whether it's watched.
+      std::uint64_t kwin_layout_at_start = 0;
+      bool kwin_layout_watched = false;
 
       int plane_id;
       int crtc_id;
@@ -2767,6 +2795,79 @@ namespace platf {
     return std::pair {layout->width, layout->height};
   }
 
+  // The same on KWin: the machine host has no Wayland connection there either, and a KMS CRTC sits
+  // at 0x0 whatever KWin's layout. The session broker reports that layout too. A reply serves for
+  // two seconds. Called under display_mutex.
+  static std::optional<linux_display::layout::layout_t> kwin_layout() {
+    using namespace std::chrono_literals;
+    static std::optional<linux_display::layout::layout_t> cached;
+    static std::chrono::steady_clock::time_point cached_at;
+    static bool warned = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (cached_at.time_since_epoch().count() && now - cached_at < 2s) return cached;
+
+    const gchar *arguments[] = {"/usr/libexec/vibeshine/vibepollo-session-exec", "display-layout", nullptr};
+    std::optional<linux_display::layout::layout_t> layout;
+    if (const auto reply = bounded_helper_reply(arguments, now + 1s, linux_display::layout::max_reply_bytes)) {
+      layout = linux_display::layout::parse(*reply);
+    }
+    if (!layout && !warned) {
+      BOOST_LOG(warning) << "Couldn't read the KWin output layout; absolute mouse and touch input may land in the wrong place"sv;
+    }
+    warned = !layout;
+    cached = std::move(layout);
+    cached_at = std::chrono::steady_clock::now();
+    return cached;
+  }
+
+  // KWin's outputs move while a capture runs (the user rearranging monitors, another stream's
+  // virtual display coming or going), often inside the same box. As watch_hyprland_layout, but
+  // any change to an output restarts the captures.
+  static void watch_kwin_layout() {
+    static std::once_flag started;
+    std::call_once(started, [] {
+      std::thread([] {
+        using namespace std::chrono_literals;
+        for (;;) {
+          std::optional<linux_display::layout::layout_t> layout;
+          {
+            std::lock_guard lock {kms::display_mutex};
+            layout = kwin_layout();
+          }
+          kms::kwin_layout_now = layout ? linux_display::layout::fingerprint(*layout) : 0;
+          std::this_thread::sleep_for(2s);
+        }
+      }).detach();
+    });
+  }
+
+  // Place each KMS output where KWin lays it out (as correlate_to_hyprland_layout). Returns the
+  // layout's bounding box when it was applied.
+  static std::optional<std::pair<int, int>> correlate_to_kwin_layout(std::vector<kms::card_descriptor_t> &cds) {
+    const auto layout = kwin_layout();
+    // (as read, even unplaced: an output no KMS output matches yet would look like a change on every check)
+    kms::kwin_layout = layout ? linux_display::layout::fingerprint(*layout) : 0;
+    if (!layout) return std::nullopt;
+    std::vector<linux_display::layout::capture_output_t<platf::touch_port_t>> capture_outputs;
+    for (auto &card_descriptor : cds) {
+      for (auto &[_, monitor_descriptor] : card_descriptor.crtc_to_monitor) {
+        if (monitor_descriptor.monitor_index) {
+          capture_outputs.push_back({monitor_descriptor.connector_name, &monitor_descriptor.viewport});
+        }
+      }
+    }
+    const auto unplaced = linux_display::layout::place(*layout, capture_outputs);
+    static std::vector<std::string> logged_unplaced;
+    if (unplaced != logged_unplaced) {
+      for (const auto &name : unplaced) {
+        BOOST_LOG(warning) << "Couldn't place KWin output ["sv << name << "] on a unique, unrotated KMS output"sv;
+      }
+      logged_unplaced = unplaced;
+    }
+    if (unplaced.size() == layout->outputs.size()) return std::nullopt;
+    return std::pair {layout->width, layout->height};
+  }
+
   // Called only while kms::display_mutex protects the shared enumeration state.
   static std::vector<std::string> kms_display_names_unlocked(mem_type_e hwdevice_type) {
     std::uint32_t count = 0;
@@ -2883,10 +2984,13 @@ namespace platf {
     }
 
     std::optional<std::pair<int, int>> hyprland_layout_size;
+    std::optional<std::pair<int, int>> kwin_layout_size;
     if (!wl::init()) {
       correlate_to_wayland(cds);
     } else if (linux_display::hyprland_kms_session()) {
       hyprland_layout_size = correlate_to_hyprland_layout(cds);
+    } else if (linux_display::kwin_machine_session()) {
+      kwin_layout_size = correlate_to_kwin_layout(cds);
     }
 
     // Deduce the full virtual desktop size
@@ -2917,6 +3021,10 @@ namespace platf {
       std::tie(kms::env_logical_width, kms::env_logical_height) = *hyprland_layout_size;
     }
     kms::hyprland_layout_size = hyprland_layout_size ? kms::pack_size(hyprland_layout_size->first, hyprland_layout_size->second) : 0;
+    // KWin maps absolute input onto every output it lays out too.
+    if (kwin_layout_size) {
+      std::tie(kms::env_logical_width, kms::env_logical_height) = *kwin_layout_size;
+    }
 
     BOOST_LOG(debug) << "Desktop resolution: "sv << kms::env_width << 'x' << kms::env_height;
 

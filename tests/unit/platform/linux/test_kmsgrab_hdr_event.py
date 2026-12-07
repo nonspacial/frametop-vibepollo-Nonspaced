@@ -71,6 +71,7 @@ namespace platf {
   } card;
   std::optional<unsigned> connector_id=1;
   std::optional<uint64_t> hdr_metadata_blob_id=10;
+bool kwin_layout_changed() { return false; }
 @@STRICT@@
   capture_e metadata_status(){
 @@REFRESH@@

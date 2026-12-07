@@ -112,6 +112,17 @@ int main() {
  unsetenv("VIBEPOLLO_MACHINE_HOST");
  setenv("VIBEPOLLO_SESSION_BACKEND","hyprland-kms",1);
  assert(!linux_display::hyprland_kms_session());
+ // KWin's machine session reads the layout too, beside Hyprland's; neither is the other.
+ setenv("VIBEPOLLO_MACHINE_HOST","1",1);
+ setenv("VIBEPOLLO_SESSION_BACKEND","kwin",1);
+ assert(linux_display::kwin_machine_session() && !linux_display::hyprland_kms_session());
+ setenv("VIBEPOLLO_SESSION_BACKEND","hyprland-kms",1);
+ assert(!linux_display::kwin_machine_session() && linux_display::hyprland_kms_session());
+ setenv("VIBEPOLLO_MACHINE_HOST","0",1);
+ setenv("VIBEPOLLO_SESSION_BACKEND","kwin",1);
+ assert(!linux_display::kwin_machine_session());
+ unsetenv("VIBEPOLLO_MACHINE_HOST");
+ setenv("VIBEPOLLO_SESSION_BACKEND","hyprland-kms",1);
  assert(std::string(linux_display::backend().capabilities().backend_name)=="kscreen-vkms");
  {
   // Frametop windows: the user session's own instance lists Hyprland's outputs, window ones too.
