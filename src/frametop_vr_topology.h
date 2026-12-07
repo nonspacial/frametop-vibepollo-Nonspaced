@@ -24,6 +24,10 @@
  *   the desk record by Frametop).
  * - The desktop keeps a real monitor on: if the topology would turn every one off, the primary (else
  *   the first one on) stays on where it is (`kept_on`).
+ * - Normalised: the frame goes onto the live desktop with the top left of all the outputs on at 0,0
+ *   (`offset`), since KWin refuses an enabled output at a negative place and moves the whole
+ *   desktop to keep its top left at 0,0. With the switch off the real monitors may be written then,
+ *   but only all moved by one shift: none moves beside another.
  */
 #pragma once
 
@@ -221,6 +225,18 @@ namespace frametop_monitors {
         out.kept_on = kept->id;
       }
     }
+    // Normalised: KWin refuses an enabled output at a negative place (kde_output_management_v2's
+    // apply: "Position of enabled output ... is negative"), and moves the whole desktop so its top
+    // left is at 0,0 (Workspace::updateOutputs). So the frame goes onto the live desktop with the
+    // top left of every output on at 0,0: nothing written is negative, KWin has nothing to move, and
+    // what's written is what's read back. Outputs keep their places relative to each other.
+    std::optional<vr_point_t> top_left;
+    for (const auto &[id, o] : out.outputs) {
+      if (!o.on) continue;
+      const vr_point_t at {o.at.x + out.offset.x, o.at.y + out.offset.y};
+      top_left = top_left ? vr_point_t {std::min(top_left->x, at.x), std::min(top_left->y, at.y)} : at;
+    }
+    if (top_left) out.offset = {out.offset.x - top_left->x, out.offset.y - top_left->y};
     return out;
   }
 

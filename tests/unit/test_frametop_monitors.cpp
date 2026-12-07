@@ -59,6 +59,10 @@ namespace {
     std::optional<inventory_t> inventory() override {
       if (auto run = std::exchange(while_reading, nullptr)) run();
       if (!readable) return std::nullopt;
+      if (slow_reads > 0) {  // (KScreen's query timing out while KWin turns an output off)
+        --slow_reads;
+        return std::nullopt;
+      }
       return now;
     }
 
@@ -77,6 +81,9 @@ namespace {
     bool normalise = false;  // moves the whole desktop to keep its top left at 0,0 (KWin)
     bool kde_primary = false;  // keeps the primary as KScreen does (priority 1; an off primary hands it on)
     bool kde_priorities = false;  // renumbers priorities as libkscreen does (see apply)
+    bool kwin = false;  // KWin 6.8 as the PC test met it: refuses negatives silently, renormalises (see apply)
+    int slow_reads_after_off = 3;  // with kwin: the reads that time out after an output is turned off
+    int slow_reads = 0;
 
     std::string apply(const std::vector<target_t> &targets, const inventory_t &) override {
       applied.push_back(targets);
@@ -85,6 +92,7 @@ namespace {
         if (auto why = refuse_when(targets); !why.empty()) return why;
       }
       if (deaf) return {};
+      const auto before_apply = now;
       if (side_effect) std::exchange(side_effect, nullptr)();
       for (const auto &t : targets) {
         if (ignored.contains(t.id)) continue;
@@ -142,7 +150,26 @@ namespace {
           m->primary = rank == 1;
         }
       }
-      if (normalise) {
+      if (kwin) {
+        // As KWin 6.8 (outputmanagement_v2.cpp's apply): an enabled output at a negative place and
+        // the whole configuration is refused, which kscreen-doctor's caller doesn't hear (the PC
+        // test: "isn't as the VR layout has it" after an answer of success).
+        for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
+          for (const auto &m : *list) {
+            if (m.on && m.place.contains("x") && (m.place["x"].get<int>() < 0 || m.place["y"].get<int>() < 0)) {
+              now = before_apply;
+              return {};
+            }
+          }
+        }
+        // KScreen's query times out for a while once an output is turned off (the PC test, B).
+        if (std::any_of(targets.begin(), targets.end(), [](const target_t &t) {
+              return !t.on;
+            })) {
+          slow_reads = slow_reads_after_off;
+        }
+      }
+      if (normalise || kwin) {
         // As KWin: the whole desktop moved so its top left is at 0,0.
         int x0 = INT_MAX, y0 = INT_MAX;
         for (auto *list : {&now.monitors, &now.virtual_outputs}) {
@@ -1693,8 +1720,7 @@ TEST_F(FrametopMonitors, AnUnreadableStoreLeavesTheDeskAloneWhereNoneIsKept) {
 // --- Frametop's VR layout (#19): written as given while it's in force, never with the desk's restore ---
 
 namespace {
-  // Where layout() puts B and the virtual monitor, live: its frame (A at 2560,1271) anchored on A,
-  // which stays where it is (0,0).
+  // Where layout() puts B and the virtual monitor from A (its frame's A at 2560,1271).
   const json B_VR {{"x", 0 - 2560}, {"y", 1595 - 1271}};
   const json V_VR {{"x", 2886 - 2560}, {"y", 0 - 1271}};
 
@@ -1744,6 +1770,11 @@ namespace {
 
     json at(const std::string &id) {
       return platform.get(id).place.is_object() ? json {{"x", platform.get(id).place.value("x", 0)}, {"y", platform.get(id).place.value("y", 0)}} : json {};
+    }
+
+    // Where it is from A, the anchor (a write is normalised, so the whole desktop may move).
+    json rel(const std::string &id) {
+      return {{"x", at(id)["x"].get<int>() - at("A")["x"].get<int>()}, {"y", at(id)["y"].get<int>() - at("A")["y"].get<int>()}};
     }
   };
 }  // namespace
@@ -1813,7 +1844,7 @@ TEST_F(FrametopVrLayout, WrittenOnlyWhileTheFlagIsSet) {
   auto lease = manager.hold();  // Frametop's connect
   ASSERT_TRUE(lease);
   EXPECT_EQ((*store.state)["desk_layout"][0]["place"], (json {{"x", 0}, {"y", 0}})) << "the desk layout, recorded first";
-  EXPECT_EQ(at("B"), B_VR);
+  EXPECT_EQ(rel("B"), B_VR);
   EXPECT_TRUE(manager.state()["vr_layout_written"].get<bool>());
 }
 
@@ -1826,9 +1857,9 @@ TEST_F(FrametopVrLayout, WrittenAsGivenWithTheSwitchOn) {
   ASSERT_EQ(manager.set_vr_layout(layout(), &taken), "");
   EXPECT_EQ(taken, manager_t::vr_taken_e::written);
   ASSERT_EQ(platform.applied.size(), 1u) << "one write";
-  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 0}})) << "its anchor: where it is";
-  EXPECT_EQ(at("B"), B_VR);
-  EXPECT_EQ(at("Virtual-1"), V_VR);
+  EXPECT_EQ(at("B"), (json {{"x", 0}, {"y", 1595}})) << "normalised: nothing negative, the layout's own frame here";
+  EXPECT_EQ(rel("B"), B_VR);
+  EXPECT_EQ(rel("Virtual-1"), V_VR);
   for (const auto &t : platform.applied[0]) {
     EXPECT_FALSE(t.mode) << t.id << ": only its place";
     EXPECT_FALSE(t.scale) << t.id;
@@ -1842,7 +1873,7 @@ TEST_F(FrametopVrLayout, TheSwitchIsTheBodysNotThePlans) {
   auto manager = make();
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout()), "");
-  EXPECT_EQ(at("B"), B_VR) << "written as given";
+  EXPECT_EQ(rel("B"), B_VR) << "written as given";
 }
 
 TEST_F(FrametopVrLayout, TheVirtualOnlyBodyFrametopSendsWithTheSwitchOff) {
@@ -1854,17 +1885,15 @@ TEST_F(FrametopVrLayout, TheVirtualOnlyBodyFrametopSendsWithTheSwitchOff) {
   body.monitors["A"] = {999, 999};  // ignored without real_monitors
   body.off = {"B"};
   ASSERT_EQ(manager.set_vr_layout(body), "");
-  ASSERT_EQ(platform.applied.size(), 1u);
-  ASSERT_EQ(platform.applied[0].size(), 1u) << "only the virtual monitor: the real ones aren't moved";
-  EXPECT_EQ(platform.applied[0][0].id, "Virtual-1");
-  EXPECT_EQ(at("Virtual-1"), (json {{"x", 326}, {"y", -1271}})) << "exactly as given, even above 0";
-  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 0}}));
-  EXPECT_EQ(at("B"), (json {{"x", 2560}, {"y", 0}}));
+  ASSERT_EQ(platform.applied.size(), 1u) << "one write";
+  EXPECT_EQ(rel("Virtual-1"), (json {{"x", 326}, {"y", -1271}})) << "as given, from A";
+  EXPECT_EQ(rel("B"), (json {{"x", 2560}, {"y", 0}})) << "the real ones only all moved together (nothing negative)";
+  EXPECT_EQ(at("Virtual-1"), (json {{"x", 326}, {"y", 0}}));
   EXPECT_TRUE(platform.get("B").on) << "its off list is ignored too";
   const auto composed = manager.vr_layout_in_force();
   ASSERT_TRUE(composed);
-  EXPECT_EQ(composed->monitors.at("A"), (vr_point_t {0, 0})) << "the real monitors where they are";
-  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 0}));
+  EXPECT_EQ(composed->monitors.at("A"), (vr_point_t {0, 1271})) << "the real monitors where they are";
+  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 1271}));
   EXPECT_TRUE(composed->off.empty());
 }
 
@@ -1873,15 +1902,15 @@ TEST_F(FrametopVrLayout, TurningTheSwitchOffPutsTheRealMonitorsItMovedBack) {
   ASSERT_EQ(manager.set_plan(controlled()), "");
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout()), "");
-  ASSERT_EQ(at("B"), B_VR);
+  ASSERT_EQ(rel("B"), B_VR);
   ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");  // the switch off: the plan let go
   ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");
-  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 0}})) << "back to its desk place, from the record";
-  EXPECT_EQ(at("B"), (json {{"x", 2560}, {"y", 0}}));
-  EXPECT_EQ(at("Virtual-1"), (json {{"x", 326}, {"y", -1271}}));
+  EXPECT_EQ(rel("B"), (json {{"x", 2560}, {"y", 0}})) << "back on its desk place beside A, from the record";
+  EXPECT_EQ(rel("Virtual-1"), (json {{"x", 326}, {"y", -1271}}));
+  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 1271}})) << "normalised: the virtual monitor above at y 0";
   const auto composed = manager.vr_layout_in_force();
   ASSERT_TRUE(composed);
-  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 0})) << "the composition puts them on their desk places";
+  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 1271})) << "the composition puts them on their desk places";
   EXPECT_TRUE(composed->off.empty());
 }
 
@@ -1891,7 +1920,7 @@ TEST_F(FrametopVrLayout, AMonitorWithoutAShownPanelIsOffAndStaysOff) {
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
   EXPECT_FALSE(platform.get("B").on);
-  EXPECT_EQ(at("Virtual-1"), V_VR);
+  EXPECT_EQ(rel("Virtual-1"), V_VR);
   // Another stream ends: the plan's recheck agrees with the layout, so B isn't turned on again.
   auto second = manager.hold();
   const auto writes = platform.applied.size();
@@ -1913,11 +1942,11 @@ TEST_F(FrametopVrLayout, AWriteThatFailsIsRefusedAndNeverHappensLater) {
   const auto composed = manager.vr_layout_in_force();
   ASSERT_TRUE(composed);
   EXPECT_TRUE(composed->off.empty()) << "the one before stands: not the refused one's off list";
-  EXPECT_EQ(composed->monitors.at("A"), (vr_point_t {0, 0}));
+  EXPECT_EQ(composed->monitors.at("A"), (vr_point_t {0, 1271})) << "where the one before put it";
   EXPECT_TRUE(platform.get("B").on);
   auto second = manager.hold();  // another stream: nothing writes the refused one
   EXPECT_TRUE(platform.get("B").on);
-  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 0}}));
+  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 1271}}));
 }
 
 TEST_F(FrametopVrLayout, TheVirtualMonitorsConnectorIsLookedUpAtEachWrite) {
@@ -1928,8 +1957,8 @@ TEST_F(FrametopVrLayout, TheVirtualMonitorsConnectorIsLookedUpAtEachWrite) {
   platform.now.virtual_outputs.push_back(other);
   client_outputs["u2"] = "Virtual-2";  // reconnected on another connector; Virtual-1 is someone else's now
   auto lease = manager.hold();
-  EXPECT_EQ(at("Virtual-2"), V_VR);
-  EXPECT_EQ(at("Virtual-1"), (json {{"x", 5120}, {"y", 0}})) << "another client's monitor isn't moved";
+  EXPECT_EQ(rel("Virtual-2"), V_VR);
+  EXPECT_EQ(rel("Virtual-1"), (json {{"x", 5120}, {"y", 0}})) << "another client's monitor isn't moved (from A)";
 }
 
 TEST_F(FrametopVrLayout, AnOlderSendThatLandsLateIsIgnored) {
@@ -1945,7 +1974,7 @@ TEST_F(FrametopVrLayout, AnOlderSendThatLandsLateIsIgnored) {
   ASSERT_EQ(manager.set_vr_layout(older, &taken), "");
   EXPECT_EQ(taken, manager_t::vr_taken_e::stale);
   EXPECT_TRUE(platform.get("B").on);
-  EXPECT_EQ(at("B"), B_VR);
+  EXPECT_EQ(rel("B"), B_VR);
 }
 
 TEST_F(FrametopVrLayout, TheDeskLayoutComesBackOverIt) {
@@ -1986,7 +2015,7 @@ TEST_F(FrametopVrLayout, OneThatComesWhileTheEndRunsWaitsForTheNextConnect) {
   }
   EXPECT_TRUE(manager.state()["vr_layout_waiting"].get<bool>());
   auto next = manager.hold();
-  EXPECT_EQ(at("B"), B_VR) << "written at the next connect, after its record";
+  EXPECT_EQ(rel("B"), B_VR) << "written at the next connect, after its record";
   EXPECT_EQ((*store.state)["desk_layout"][0]["place"], (json {{"x", 0}, {"y", 0}}));
 }
 
@@ -2107,7 +2136,7 @@ TEST_F(FrametopVrLayout, TheGetGivesTheDeskGeometryNotTheVrPlaces) {
   ASSERT_EQ(manager.set_plan(controlled()), "");
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout()), "");
-  ASSERT_EQ(at("B"), B_VR);
+  ASSERT_EQ(rel("B"), B_VR);
   const auto desk = manager.state()["desk"];
   ASSERT_TRUE(desk.is_array());
   ASSERT_EQ(desk.size(), 2u);
@@ -2128,7 +2157,7 @@ TEST_F(FrametopVrLayout, AfterTheSwitchTheCompositionTakesTheRealMonitorsWhereTh
   ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");  // the switch off: back on their desk places
   const auto composed = manager.vr_layout_in_force();
   ASSERT_TRUE(composed);
-  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 0}));
+  EXPECT_EQ(composed->monitors.at("B"), (vr_point_t {2560, 1271}));
   // A composition from a baseline cached at activation (the VR places) puts them where they are now.
   using remote_display_topology::node_t;
   std::vector<node_t> nodes(3);
@@ -2138,8 +2167,8 @@ TEST_F(FrametopVrLayout, AfterTheSwitchTheCompositionTakesTheRealMonitorsWhereTh
   nodes[2].id = "C", nodes[2].device_id = "C", nodes[2].physical = nodes[2].active = nodes[2].preexisting = true;
   const auto out = with_vr_layout(nodes, composed);
   ASSERT_EQ(out.size(), 2u) << "C isn't on now: not turned on";
-  EXPECT_EQ((std::pair {out[0].x, out[0].y}), (std::pair {0, 0}));
-  EXPECT_EQ((std::pair {out[1].x, out[1].y}), (std::pair {2560, 0}));
+  EXPECT_EQ((std::pair {out[0].x, out[0].y}), (std::pair {0, 1271}));
+  EXPECT_EQ((std::pair {out[1].x, out[1].y}), (std::pair {2560, 1271}));
 }
 
 TEST(FrametopWriteBoundary, APostDuringAnActivationIsAppliedAfterItNotLost) {
@@ -2254,7 +2283,7 @@ TEST(FrametopVrTopology, TheWholeDesktopInOneFrame) {
   const auto t = vr_topology({live, nullptr, l, moved, {}});
   ASSERT_TRUE(t);
   EXPECT_EQ(t->anchor, "A");
-  EXPECT_EQ(t->offset, (vr_point_t {-2560, -1271}));
+  EXPECT_EQ(t->offset, (vr_point_t {0, -1271})) << "normalised: B's live x -2560 and A's y 0 the top left";
   EXPECT_EQ(t->outputs.at("B"), (vr_output_t {true, {0, 1595}}));
   EXPECT_EQ(t->outputs.at("C"), (vr_output_t {true, {5120 + 2560, 1271}})) << "C, unnamed, where it is live, in the frame";
 }
@@ -2360,7 +2389,7 @@ TEST_F(FrametopVrLayout, AReleaseAfterTheSwitchKeepsARealMonitorItsBaselineMisse
     return n.physical && n.device_id == "B";
   });
   ASSERT_NE(b, out.end()) << "B is in the composition, so the writer leaves it on";
-  EXPECT_EQ((std::pair {b->x, b->y}), (std::pair {2560, 0}));
+  EXPECT_EQ((std::pair {b->x, b->y}), (std::pair {2560, 1271})) << "(the whole desktop down 1271: the virtual monitor above A)";
   const auto a = std::find_if(out.begin(), out.end(), [](const node_t &n) {
     return n.physical && n.device_id == "A";
   });
@@ -2391,11 +2420,11 @@ TEST_F(FrametopVrLayout, AVirtualMonitorTheLayoutDoesntNameKeepsItsLivePlace) {
     return n.id == "u3";
   });
   ASSERT_NE(v, out.end());
-  EXPECT_EQ((std::pair {v->x, v->y}), (std::pair {7000, 0})) << "where it is live";
+  EXPECT_EQ((std::pair {v->x, v->y}), (std::pair {7000, 1271})) << "where it is live (the desktop moved down 1271 with the write)";
   const auto named = std::find_if(out.begin(), out.end(), [](const node_t &n) {
     return n.id == "u2";
   });
-  EXPECT_EQ((std::pair {named->x, named->y}), (std::pair {326, -1271}));
+  EXPECT_EQ((std::pair {named->x, named->y}), (std::pair {326, 0}));
 }
 
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
@@ -2502,4 +2531,112 @@ TEST(FrametopVrTopology, TheRollbackCheckSeesThePriorityOrderAndTheModeScaleRota
   auto other_mode = live;
   other_mode.monitors[1].mode = lo;
   EXPECT_FALSE(vr_topology_holds(was, other_mode));
+}
+
+// --- the PC test of #19 (KDE Plasma 6.8.3, kwin 6.8.3): A, B and D as KScreen met them ---
+
+namespace {
+  // The user's PC: HDMI-A-1 the primary (3840x2160 at 1.25: 3072x1728) at 1920,0, DP-2
+  // (1920x1080) at 0,226, and Frametop's Virtual-1 (3840x2160 at 1.7: 2259x1271) at 4992,0.
+  struct FrametopPcTest: FrametopDeskLayout {
+    void SetUp() override {
+      FrametopDeskLayout::SetUp();
+      const video_mode_t uhd {3840, 2160, 60000}, fhd {1920, 1080, 60000};
+      auto hdmi = monitor("HDMI-A-1", true, true);
+      hdmi.mode = uhd, hdmi.modes = {uhd}, hdmi.scale = 1.25;
+      hdmi.place = {{"x", 1920}, {"y", 0}, {"priority", 1}};
+      auto dp = monitor("DP-2", true);
+      dp.mode = fhd, dp.modes = {fhd}, dp.scale = 1.0;
+      dp.place = {{"x", 0}, {"y", 226}, {"priority", 2}};
+      auto v = monitor("Virtual-1", true);
+      v.mode = uhd, v.modes = {uhd}, v.scale = 1.7;
+      v.place = {{"x", 4992}, {"y", 0}, {"priority", 3}};
+      platform.now.monitors = {hdmi, dp};
+      platform.now.virtual_outputs = {v};
+      platform.now.other_outputs = 1;
+      platform.kwin = true;
+      client_outputs["uv"] = "Virtual-1";
+    }
+
+    manager_t start() {
+      return FrametopDeskLayout::make();
+    }
+
+    static vr_layout_t body(bool real) {
+      vr_layout_t l;
+      l.real_monitors = real;
+      l.clients["frametop-linux-pc-virtual"] = "uv";
+      return l;
+    }
+
+    vr_point_t where(const std::string &id) {
+      return {platform.get(id).place["x"].get<int>(), platform.get(id).place["y"].get<int>()};
+    }
+  };
+}  // namespace
+
+TEST_F(FrametopPcTest, ALayoutWithTheVirtualMonitorAboveIsWritten) {
+  // A: HDMI-A-1 at 0,0 (its anchor), DP-2 right of it at 3072,0 (live: where Virtual-1 is now),
+  // Virtual-1 above it at y -1271. Written normalised, as KWin takes it.
+  auto manager = start();
+  manager.set_pause([](auto) {});
+  auto lease = manager.hold();
+  auto l = body(true);
+  l.monitors = {{"HDMI-A-1", {0, 0}}, {"DP-2", {3072, 0}}};
+  l.virtual_monitors["frametop-linux-pc-virtual"] = {0, -1271};
+  l.anchor.emplace("HDMI-A-1", vr_point_t {0, 0});
+  l.seq = 101;
+  manager_t::vr_taken_e taken = manager_t::vr_taken_e::stale;
+  ASSERT_EQ(manager.set_vr_layout(l, &taken), "");
+  EXPECT_EQ(taken, manager_t::vr_taken_e::written);
+  const auto h = where("HDMI-A-1");
+  EXPECT_EQ(where("DP-2"), (vr_point_t {h.x + 3072, h.y}));
+  EXPECT_EQ(where("Virtual-1"), (vr_point_t {h.x, h.y - 1271}));
+  EXPECT_EQ(std::min({h.x, where("DP-2").x, where("Virtual-1").x}), 0);
+  EXPECT_EQ(std::min({h.y, where("DP-2").y, where("Virtual-1").y}), 0) << "nothing negative: KWin takes it";
+}
+
+TEST_F(FrametopPcTest, BTurningARealMonitorOffWaitsForKScreenToSettle) {
+  // B: DP-2 off, Virtual-1 right of HDMI-A-1. KScreen's query times out for a while after DP-2 goes
+  // off; the readback waits for it rather than rolling back.
+  auto manager = start();
+  int waits = 0;
+  manager.set_pause([&](auto) {
+    ++waits;
+  });
+  auto lease = manager.hold();
+  auto l = body(true);
+  l.monitors = {{"HDMI-A-1", {0, 0}}};
+  l.virtual_monitors["frametop-linux-pc-virtual"] = {3072, 0};
+  l.off = {"DP-2"};
+  l.anchor.emplace("HDMI-A-1", vr_point_t {0, 0});
+  l.seq = 103;
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_FALSE(platform.get("DP-2").on);
+  EXPECT_EQ(where("Virtual-1"), (vr_point_t {where("HDMI-A-1").x + 3072, where("HDMI-A-1").y}));
+  EXPECT_GE(waits, 3) << "asked again until KScreen answered";
+}
+
+TEST_F(FrametopPcTest, DTheSwitchOffPutsDp2BackWithTheVirtualMonitorLeftOfIt) {
+  // C first: DP-2 moved by VR to HDMI-A-1's left at the top (0,0). Then D, the switch off: DP-2
+  // back on its desk place, Virtual-1 left of it (x -2259 in the desk frame).
+  auto manager = start();
+  manager.set_pause([](auto) {});
+  auto lease = manager.hold();
+  auto c = body(true);
+  c.monitors = {{"HDMI-A-1", {0, 0}}, {"DP-2", {-1920, 0}}};
+  c.anchor.emplace("HDMI-A-1", vr_point_t {0, 0});
+  c.seq = 50;
+  ASSERT_EQ(manager.set_vr_layout(c), "");
+  ASSERT_EQ(where("DP-2"), (vr_point_t {0, 0}));
+  auto d = body(false);
+  d.monitors = {{"HDMI-A-1", {1920, 0}}, {"DP-2", {0, 226}}};
+  d.virtual_monitors["frametop-linux-pc-virtual"] = {-2259, 226};
+  d.anchor.emplace("HDMI-A-1", vr_point_t {1920, 0});
+  d.seq = 104;
+  ASSERT_EQ(manager.set_vr_layout(d), "");
+  const auto dp = where("DP-2");
+  EXPECT_EQ(where("HDMI-A-1"), (vr_point_t {dp.x + 1920, dp.y - 226})) << "DP-2 on its desk place beside HDMI-A-1";
+  EXPECT_EQ(where("Virtual-1"), (vr_point_t {dp.x - 2259, dp.y}));
+  EXPECT_EQ(where("Virtual-1").x, 0) << "normalised: nothing negative";
 }

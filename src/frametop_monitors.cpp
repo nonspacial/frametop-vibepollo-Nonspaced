@@ -828,6 +828,13 @@ namespace frametop_monitors {
         if (b.on && m && priority(b) != priority(*m)) order_lost = true;
       }
     }
+    // And the places as one batch too: if any output isn't where it was (KWin may have moved the
+    // whole desktop), every one goes back to its own, so none lands on another's or at a negative.
+    for (const auto &[id, o] : was.outputs) {
+      const auto *m = find(now->monitors, id);
+      if (!m) m = find(now->virtual_outputs, id);
+      if (m && o.on && (!m->on || live_place(*m) != o.at)) order_lost = true;
+    }
     std::vector<target_t> back;
     for (const auto &[id, o] : was.outputs) {
       const auto *m = find(now->monitors, id);
@@ -852,13 +859,31 @@ namespace frametop_monitors {
       }
     }
     std::string why;
-    const auto after = platform_.inventory();
+    const auto after = read_settled_locked([&](const inventory_t &inv) {
+      return vr_topology_holds(was, inv, &why);
+    });
     if (!after || !vr_topology_holds(was, *after, &why)) {
       log("the monitors aren't back as they were before the VR layout: " + (after ? why : std::string {"couldn't read them"}));
       return false;
     }
     log("the monitors are back as they were before the VR layout");
     return true;
+  }
+
+  std::optional<inventory_t> manager_t::read_settled_locked(const std::function<bool(const inventory_t &)> &settled) {
+    // KScreen can take a while after a write, a monitor turned off above all (its query times out
+    // while KWin turns the output off): asked again, a while apart, until the desktop is as wanted
+    // or settle_time has passed. The last answer read (none: never read).
+    std::optional<inventory_t> last;
+    const auto tries = std::max<std::int64_t>(1, settle_time / settle_step);
+    for (std::int64_t i = 0; i < tries; ++i) {
+      if (i) pause_(settle_step);
+      if (auto now = platform_.inventory()) {
+        if (settled(*now)) return now;
+        last = std::move(now);
+      }
+    }
+    return last;
   }
 
   bool manager_t::write_vr_locked() {
@@ -896,10 +921,16 @@ namespace frametop_monitors {
     }
     if (!targets.empty()) {
       const auto error = platform_.apply(targets, *now);
-      const auto after = error.empty() ? platform_.inventory() : std::nullopt;
       std::string failed = error;
-      if (error.empty() && (!after || !vr_topology_holds(*topology, *after, &failed))) {
-        if (!after) failed = "couldn't read the monitors after the write";
+      if (error.empty()) {
+        const auto after = read_settled_locked([&](const inventory_t &inv) {
+          return vr_topology_holds(*topology, inv);
+        });
+        if (!after) {
+          failed = "couldn't read the monitors after the write";
+        } else {
+          vr_topology_holds(*topology, *after, &failed);
+        }
       }
       if (!failed.empty()) {
         last_error_ = failed;
@@ -917,6 +948,11 @@ namespace frametop_monitors {
     }
     vr_written_ = true;
     return true;
+  }
+
+  void manager_t::set_pause(std::function<void(std::chrono::milliseconds)> pause) {
+    std::lock_guard lock {mutex_};
+    pause_ = std::move(pause);
   }
 
   void manager_t::set_clock(std::function<std::chrono::steady_clock::time_point()> clock) {

@@ -59,6 +59,7 @@
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace frametop_monitors {
@@ -244,6 +245,14 @@ namespace frametop_monitors {
     /// For the tests: the clock pending_ttl is measured on.
     void set_clock(std::function<std::chrono::steady_clock::time_point()> clock);
 
+    /// How long a write's (or a rollback's) readback waits for KScreen to settle, asking again
+    /// every settle_step: turning a monitor off makes its query time out for a few seconds.
+    static constexpr std::chrono::milliseconds settle_time {std::chrono::seconds {8}};
+    static constexpr std::chrono::milliseconds settle_step {250};
+
+    /// For the tests: how a readback waits between asks (else it sleeps).
+    void set_pause(std::function<void(std::chrono::milliseconds)> pause);
+
     /// The monitors as they are, the plan, whether it applies now, and on KDE the desk layout:
     /// whether a restore of it is pending, at which step and why.
     nlohmann::json state();
@@ -313,6 +322,9 @@ namespace frametop_monitors {
     std::optional<vr_topology_t> vr_topology_locked(const inventory_t &now, std::string *why = nullptr) const;
     /// Every output back as `before` had it, checked after; false when it isn't (logged).
     bool restore_locked(const inventory_t &before);
+    /// The monitors once `settled` holds for them, asked again every settle_step for settle_time;
+    /// else the last answer read (none: never read).
+    std::optional<inventory_t> read_settled_locked(const std::function<bool(const inventory_t &)> &settled);
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
 
@@ -372,6 +384,9 @@ namespace frametop_monitors {
     bool apply_failed_ = false;  // apply_locked()'s pass met a refusal
     std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
       return std::chrono::steady_clock::now();
+    };
+    std::function<void(std::chrono::milliseconds)> pause_ = [](std::chrono::milliseconds wait) {
+      std::this_thread::sleep_for(wait);
     };
     // refusal_locked(), for launch_refusal(): 0 none, 1 the previous run, 2 the last end.
     std::atomic<int> admission_ {0};
