@@ -220,7 +220,16 @@ namespace frametop_monitors::service {
       }
     }
     manager_t::vr_taken_e how = manager_t::vr_taken_e::written;
-    error = manager->set_vr_layout(std::move(*layout), &how);
+    const auto write = [&] {
+      error = manager->set_vr_layout(std::move(*layout), &how);
+    };
+    // Inside the desktop's one write boundary, taken before the manager's lock: a Remote Monitor's
+    // composition writes under it too, so this waits for one under way and is applied after it.
+    if (const auto hooks = current_host(); hooks.display_write) {
+      if (!hooks.display_write(write)) return std::string {busy_prefix} + "the desktop's layout is being changed; try again";
+    } else {
+      write();
+    }
     if (error.empty() && taken) {
       *taken = how == manager_t::vr_taken_e::written ? "written" : how == manager_t::vr_taken_e::pending ? "pending" : "stale";
     }

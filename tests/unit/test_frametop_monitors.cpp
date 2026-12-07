@@ -2,6 +2,8 @@
 
 #include "src/frametop_monitors.h"
 #include "src/frametop_monitors_layout.h"
+#include "src/frametop_write_boundary.h"
+#include "src/display_target_lease.h"
 
 #include <algorithm>
 #include <functional>
@@ -65,9 +67,16 @@ namespace {
       return m != now.monitors.end() ? *m : *std::find_if(now.virtual_outputs.begin(), now.virtual_outputs.end(), named);
     }
 
+    std::function<std::string(const std::vector<target_t> &)> refuse_when;  // refuses these ("" takes them)
+    bool deaf = false;  // says it took them and changes nothing (a desktop that ignores a write)
+
     std::string apply(const std::vector<target_t> &targets, const inventory_t &) override {
       applied.push_back(targets);
       if (!refuse.empty()) return refuse;
+      if (refuse_when) {
+        if (auto why = refuse_when(targets); !why.empty()) return why;
+      }
+      if (deaf) return {};
       for (const auto &t : targets) {
         auto &m = get(t.id);
         m.on = t.on;
@@ -1954,4 +1963,146 @@ TEST_F(FrametopMonitors, NoVrLayoutWhereThePlatformDoesntKeepADeskLayout) {
   EXPECT_NE(manager.set_vr_layout(l), "") << "Hyprland and Windows: refused";
   auto lease = manager.hold();
   EXPECT_TRUE(platform.applied.empty());
+}
+
+// --- Sol round 1 on #19 ---
+
+TEST_F(FrametopVrLayout, AnOffListTheDesktopRefusesIsRefusedWithItsPlaces) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");
+  // The places already match, but turning B off fails: nothing of it is taken.
+  auto l = layout(true);
+  l.monitors["A"] = {0, 0};
+  platform.refuse_when = [](const std::vector<target_t> &targets) {
+    return std::any_of(targets.begin(), targets.end(), [](const target_t &t) {
+      return t.id == "B" && !t.on;
+    }) ? std::string {"B can't go off"} : std::string {};
+  };
+  manager_t::vr_taken_e taken = manager_t::vr_taken_e::stale;
+  EXPECT_NE(manager.set_vr_layout(l, &taken), "") << "refused, not written";
+  EXPECT_TRUE(platform.get("B").on);
+  const auto composed = manager.vr_layout_in_force();
+  ASSERT_TRUE(composed);
+  EXPECT_FALSE(composed->real_monitors) << "the one before stands";
+  platform.refuse_when = nullptr;
+  auto second = manager.hold();  // nothing later turns B off for the refused one
+  EXPECT_TRUE(platform.get("B").on);
+}
+
+TEST_F(FrametopVrLayout, AWriteTheDesktopIgnoresIsRefused) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  platform.deaf = true;
+  EXPECT_NE(manager.set_vr_layout(layout()), "") << "checked after: it didn't take";
+  EXPECT_FALSE(manager.state()["vr_layout_written"].get<bool>());
+}
+
+TEST_F(FrametopVrLayout, AWriteTheDesktopShiftsWholeStillTook) {
+  // KWin keeping its top left at 0,0: everything moved down by the same 1271.
+  auto manager = make();
+  auto lease = manager.hold();
+  platform.refuse_when = [this](const std::vector<target_t> &targets) {
+    for (const auto &t : targets) {
+      if (t.on && t.place.contains("y") && t.place["y"].get<int>() < 0) {
+        for (auto *list : {&platform.now.monitors, &platform.now.virtual_outputs}) {
+          for (auto &m : *list) {
+            if (m.place.contains("y")) m.place["y"] = m.place["y"].get<int>() + 1271;
+          }
+        }
+        auto &v = platform.get(t.id);
+        v.place = {{"x", t.place["x"]}, {"y", t.place["y"].get<int>() + 1271}};
+        platform.deaf = true;  // (this call: already done here)
+      }
+    }
+    return std::string {};
+  };
+  EXPECT_EQ(manager.set_vr_layout(virtual_only()), "");
+  platform.deaf = false;
+  EXPECT_EQ(at("Virtual-1"), (json {{"x", 326}, {"y", 0}}));
+  EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 1271}})) << "the real monitors stay where they are beside each other";
+}
+
+TEST_F(FrametopVrLayout, TheGetGivesTheDeskGeometryNotTheVrPlaces) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  ASSERT_EQ(at("B"), (json {{"x", 0}, {"y", 1595}}));
+  const auto desk = manager.state()["desk"];
+  ASSERT_TRUE(desk.is_array());
+  ASSERT_EQ(desk.size(), 2u);
+  EXPECT_EQ(desk[1]["id"], "B");
+  EXPECT_EQ(desk[1]["position"], (json {{"x", 2560}, {"y", 0}})) << "where the desk layout has it";
+  EXPECT_EQ(desk[1]["mode"]["width"], 2560);
+  EXPECT_DOUBLE_EQ(desk[1]["scale"].get<double>(), 1.0);
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(manager.state()["desk"].is_null()) << "none once it's back";
+}
+
+TEST_F(FrametopVrLayout, AfterTheSwitchTheCompositionTakesTheRealMonitorsWhereTheyAreNow) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  ASSERT_EQ(manager.set_vr_layout(virtual_only()), "");  // the switch off: back on their desk places
+  const auto composed = manager.vr_layout_in_force();
+  ASSERT_TRUE(composed && composed->current);
+  EXPECT_EQ(composed->current->at("B"), (vr_point_t {2560, 0}));
+  // A composition from a baseline cached at activation (the VR places) puts them where they are now.
+  using remote_display_topology::node_t;
+  std::vector<node_t> nodes(3);
+  nodes[0].id = nodes[0].device_id = "A", nodes[0].physical = nodes[0].active = nodes[0].preexisting = true;
+  nodes[0].x = 2560, nodes[0].y = 1271;
+  nodes[1].id = nodes[1].device_id = "B", nodes[1].physical = nodes[1].active = nodes[1].preexisting = true, nodes[1].y = 1595;
+  nodes[2].id = "C", nodes[2].device_id = "C", nodes[2].physical = nodes[2].active = nodes[2].preexisting = true;
+  const auto out = with_vr_layout(nodes, composed);
+  ASSERT_EQ(out.size(), 2u) << "C isn't on now: not turned on";
+  EXPECT_EQ((std::pair {out[0].x, out[0].y}), (std::pair {0, 0}));
+  EXPECT_EQ((std::pair {out[1].x, out[1].y}), (std::pair {2560, 0}));
+}
+
+TEST(FrametopWriteBoundary, APostDuringAnActivationIsAppliedAfterItNotLost) {
+  display_target::registry_t leases;
+  std::promise<void> holding, done;
+  std::thread activation([&] {
+    auto lease = leases.begin_mutation();  // the composition's write
+    holding.set_value();
+    done.get_future().wait_for(std::chrono::milliseconds {150});
+  });
+  holding.get_future().wait();
+  bool written = false;
+  const auto started = std::chrono::steady_clock::now();
+  const bool ran = run_queued([&] {
+    return leases.begin_mutation();
+  }, [&] {
+    written = true;
+  }, std::chrono::seconds {5}, std::chrono::milliseconds {10});
+  activation.join();
+  EXPECT_TRUE(ran);
+  EXPECT_TRUE(written) << "queued behind the activation";
+  EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds {100}) << "after it, not alongside";
+}
+
+TEST(FrametopWriteBoundary, StillBusyAfterTheWaitRunsNothing) {
+  display_target::registry_t leases;
+  std::promise<void> holding, release;
+  std::thread activation([&] {
+    auto lease = leases.begin_mutation();
+    holding.set_value();
+    release.get_future().wait();
+  });
+  holding.get_future().wait();
+  bool written = false;
+  EXPECT_FALSE(run_queued([&] {
+    return leases.begin_mutation();
+  }, [&] {
+    written = true;
+  }, std::chrono::milliseconds {60}, std::chrono::milliseconds {10}));
+  EXPECT_FALSE(written);
+  release.set_value();
+  activation.join();
 }

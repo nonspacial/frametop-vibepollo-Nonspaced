@@ -53,6 +53,8 @@
 #include "display_helper_integration.h"
 #include "file_handler.h"
 #include "frametop_monitors_service.h"
+#include "frametop_write_boundary.h"
+#include "display_target_lease.h"
 #include "globals.h"
 #include "hardware_metrics.h"
 #include "hdr_request_policy.h"
@@ -7519,6 +7521,13 @@ launch_session->exact_target_hold.reset();
         (void) uuid;
         return std::nullopt;
   #endif
+      },
+      .display_write = [](const std::function<void()> &write) {
+        // The display mutation lease a Remote Monitor's composition writes under: waited for, so a
+        // VR layout POST during an activation is applied once it's done (frametop_write_boundary.h).
+        return frametop_monitors::run_queued([] {
+          return display_target::leases().begin_mutation();
+        }, write, std::chrono::seconds {10}, std::chrono::milliseconds {25});
       },
     });
   }

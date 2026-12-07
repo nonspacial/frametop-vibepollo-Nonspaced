@@ -49,6 +49,9 @@ namespace frametop_monitors {
     /// Each virtual monitor's paired client, by client name (its uuid; looked up as it comes, the
     /// output it has is looked up at each write).
     std::map<std::string, std::string> clients;
+    /// Without real_monitors, the real monitors on now and where (the manager's, for the
+    /// composition): it composes them there, not where its cached baseline has them.
+    std::optional<std::map<std::string, vr_point_t>> current;
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
@@ -156,6 +159,11 @@ namespace frametop_monitors {
         if (layout->real_monitors) {
           if (std::find(layout->off.begin(), layout->off.end(), id) != layout->off.end()) continue;
           if (const auto p = layout->monitors.find(id); p != layout->monitors.end()) node.x = p->second.x, node.y = p->second.y;
+        } else if (layout->current) {
+          // Where it is now (a switch-off put it back on its desk place), and only if it's on.
+          const auto p = layout->current->find(id);
+          if (p == layout->current->end()) continue;
+          node.x = p->second.x, node.y = p->second.y;
         }
       } else if (!node.preexisting) {
         if (const auto p = layout->virtual_monitors.find(node.label); p != layout->virtual_monitors.end()) {

@@ -70,6 +70,10 @@ namespace frametop_monitors::service {
   /// connect) or "stale" (older than one taken); else why not (and it's not kept).
   std::string set_vr_layout(const nlohmann::json &body, std::string *taken = nullptr);
 
+  /// How set_vr_layout's answer starts when the desktop was busy the whole time (nothing changed,
+  /// nothing kept): the route answers 503, and Frametop asks again.
+  inline constexpr std::string_view busy_prefix = "busy: ";
+
   /// The Remote Monitor composition with Frametop's VR layout in force (with_vr_layout); as
   /// composed while it isn't, or where there's no manager.
   std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes);

@@ -18,6 +18,7 @@ namespace confighttp {
   bool check_content_type(resp_https_t response, req_https_t request, const std::string_view &contentType);
   void send_response(resp_https_t response, const nlohmann::json &output_tree);
   void bad_request(resp_https_t response, req_https_t request, const std::string &error_message = "Bad Request");
+  void service_unavailable(resp_https_t response, const std::string &error_message);
 
   void getFrametopMonitors(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) return;
@@ -50,6 +51,9 @@ namespace confighttp {
     if (!body.is_object()) return bad_request(response, request, "the body must be a JSON object");
     std::string taken;
     if (const auto error = frametop_monitors::service::set_vr_layout(body, &taken); !error.empty()) {
+      if (error.starts_with(frametop_monitors::service::busy_prefix)) {
+        return service_unavailable(response, error.substr(frametop_monitors::service::busy_prefix.size()));  // nothing kept: ask again
+      }
       return bad_request(response, request, error);  // not kept: it won't happen later
     }
     auto out = frametop_monitors::service::state();
