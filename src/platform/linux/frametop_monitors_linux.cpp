@@ -125,8 +125,8 @@ namespace platf {
         return linux_private_display::kscreen_configuration();
       }
 
-      std::optional<json> query_within(std::chrono::milliseconds budget) override {
-        return linux_private_display::kscreen_configuration(budget);
+      std::optional<json> query_until(std::chrono::steady_clock::time_point deadline) override {
+        return linux_private_display::kscreen_configuration(deadline);
       }
 
       std::string apply(const std::vector<std::string> &arguments) override {

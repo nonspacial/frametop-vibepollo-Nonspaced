@@ -5,8 +5,8 @@
  *        to that script's runner (vibepollo-app-focus --kwin-windows, in the desktop session; the
  *        session broker's "kwin-windows" for the machine service).
  *
- * A move travels as one argument, "ID|OUTPUT|X|Y|W|H|OUTPUT|X|Y|W|H" (where the window is now, then
- * where it goes): KWin's internalId ({8-4-4-4-12} hex), connector names (letters, digits, '-' and
+ * A move travels as one argument, "ID|OUTPUT|X|Y|W|H|OUTPUT|X|Y|W|H|F" (where the window is now,
+ * where it goes, and whether it's fitted now, 0 or 1): KWin's internalId ({8-4-4-4-12} hex), connector names (letters, digits, '-' and
  * '_') and integers, each checked on both sides, so nothing the host sends is ever code in the
  * script; the script gets them back as JSON.
  */
@@ -70,7 +70,7 @@ namespace frametop_kwin_windows {
       return w.output + "|" + std::to_string(w.x) + "|" + std::to_string(w.y) + "|" + std::to_string(w.width) + "|" +
              std::to_string(w.height);
     };
-    return move.from.id + "|" + place(move.from) + "|" + place(move.to);
+    return move.from.id + "|" + place(move.from) + "|" + place(move.to) + (move.from.fitted ? "|1" : "|0");
   }
 
   /// The move an argument carries, or nullopt for anything else.
@@ -83,7 +83,7 @@ namespace frametop_kwin_windows {
       if (bar == std::string_view::npos) break;
       argument.remove_prefix(bar + 1);
     }
-    if (parts.size() != 11) return std::nullopt;
+    if (parts.size() != 12 || (parts[11] != "0" && parts[11] != "1")) return std::nullopt;
     const auto number = [](std::string_view text, int &out) {
       if (text.empty() || text.size() > 8) return false;
       const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
@@ -99,11 +99,12 @@ namespace frametop_kwin_windows {
       return std::nullopt;
     }
     if (!sane(move.from) || !sane(move.to)) return std::nullopt;
+    move.from.fitted = parts[11] == "1";
     return move;
   }
 
   inline nlohmann::json to_json(const window_t &w) {
-    return {{"output", w.output}, {"x", w.x}, {"y", w.y}, {"width", w.width}, {"height", w.height}};
+    return {{"output", w.output}, {"x", w.x}, {"y", w.y}, {"width", w.width}, {"height", w.height}, {"fitted", w.fitted}};
   }
 
   /// One window of the script's answer, or nullopt.
@@ -174,6 +175,7 @@ var result={windows:[],moved:[],skipped:[]};
 function eligible(w){return !!w&&!w.deleted&&!!w.managed&&(!!w.normalWindow||!!w.dialog||!!w.utility)&&!!w.output;}
 function place(w){var o=w.output.geometry,g=w.frameGeometry;return {id:String(w.internalId),output:String(w.output.name),x:Math.round(g.x-o.x),y:Math.round(g.y-o.y),width:Math.round(g.width),height:Math.round(g.height),fitted:fitted(w)};}
 function near(a,b){return a.output===b.output&&Math.abs(a.x-b.x)<=1&&Math.abs(a.y-b.y)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;}
+function still(w,from){var p=place(w);return near(p,from)&&p.fitted===!!from.fitted;}
 function fitted(w){return !!w.fullScreen||(w.maximizeMode!==undefined&&Number(w.maximizeMode)!==0)||!!w.tile;}
 var windows=workspace.windowList();
 if(!request.moves){
@@ -182,17 +184,17 @@ if(!request.moves){
   var outputs={},screens=workspace.screens||[];
   for(var s=0;s<screens.length;s++)outputs[String(screens[s].name)]=screens[s];
   function find(id){for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&String(windows[k].internalId)===id)return windows[k];}return null;}
-  // Every window sending w to an output carries along (KWin's Window::sendToOutput: its transients
-  // list, recursively). Scripts don't see that list, so it's built from what they do see: each
-  // window transient for one carried, and each X11 group transient (transient, transientFor null)
-  // of a carried one's process, as KWin adds those to its group's lists.
+  // Every window sending w to an output could carry along (KWin's Window::sendToOutput: its
+  // transients list, recursively). Scripts see neither that list nor X11 groups (which can span
+  // processes), so it's over-counted: each window transient for one carried, and every X11 group
+  // transient (transient, transientFor null) anywhere, with theirs.
   function carried(w){
     var set=[w],grew=true;
+    for(var g=0;g<windows.length;g++){var x=windows[g];if(x&&!x.deleted&&x!==w&&!!x.transient&&!x.transientFor)set.push(x);}
     while(grew){grew=false;
       for(var k=0;k<windows.length;k++){var t=windows[k];
-        if(!t||t.deleted||set.indexOf(t)>=0)continue;
-        var group=!!t.transient&&!t.transientFor;
-        for(var q=0;q<set.length;q++){if((t.transientFor&&t.transientFor===set[q])||(group&&t.pid===set[q].pid)){set.push(t);grew=true;break;}}
+        if(!t||t.deleted||set.indexOf(t)>=0||!t.transientFor)continue;
+        if(set.indexOf(t.transientFor)>=0){set.push(t);grew=true;}
       }
     }
     return set.slice(1);
@@ -203,7 +205,7 @@ if(!request.moves){
   var ready=[];
   for(var j=0;j<request.moves.length;j++){
     var m=request.moves[j],w=find(m.id),out=w&&outputs.hasOwnProperty(m.to.output)?outputs[m.to.output]:null;
-    if(w&&out&&w.moveableAcrossScreens&&(fitted(w)||w.moveable)&&near(place(w),m.from))ready.push({m:m,w:w,out:out});
+    if(w&&out&&w.moveableAcrossScreens&&(fitted(w)||w.moveable)&&still(w,m.from))ready.push({m:m,w:w,out:out});
     else result.skipped.push(m.id);
   }
   function going(t){for(var r=0;r<ready.length;r++){if(ready[r].w===t)return true;}return false;}

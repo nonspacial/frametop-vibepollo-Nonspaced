@@ -57,12 +57,15 @@ namespace {
     std::function<void()> while_reading;  // runs inside the next read (the manager's lock held)
 
     std::function<void()> each_read;  // runs inside every read (KScreen's query taking its time)
-    std::optional<std::chrono::milliseconds> budget;  // the last read's own timeout (none: it had none)
+    // The read's own deadline, on the manager's clock (none: it has none); and every one asked.
+    std::optional<std::chrono::steady_clock::time_point> until;
+    std::vector<std::chrono::steady_clock::time_point> untils;
 
-    std::optional<inventory_t> inventory_within(std::chrono::milliseconds within) override {
-      budget = within;
+    std::optional<inventory_t> inventory_until(std::chrono::steady_clock::time_point deadline) override {
+      until = deadline;
+      untils.push_back(deadline);
       auto read = inventory();
-      budget.reset();
+      until.reset();
       return read;
     }
 
@@ -2905,13 +2908,17 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   // Sol S4: each KScreen query takes 5 s and answers nothing. The wait for the monitors to settle
   // has a deadline on the clock, counting each query; the manager isn't held for it.
   auto manager = make();
-  manager.set_pause([](auto) {});
   manager.set_clock([this] {
     return clock;
   });
   ASSERT_EQ(manager.set_plan(controlled()), "");
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  std::vector<std::chrono::milliseconds> pauses;
+  manager.set_pause([&](std::chrono::milliseconds wait) {  // (round 3: the pause moves the clock too)
+    pauses.push_back(wait);
+    clock += wait;
+  });
   int reads = 0;
   bool held = false;
   std::future<int> other;  // (outlives the read: with the lock held, it ends once the lock goes)
@@ -2921,8 +2928,9 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
     written = clock;
     platform.each_read = [&] {
       ++reads;
-      // The broker's query gives up after 5 s, or sooner at its own timeout.
-      clock += std::min<std::chrono::milliseconds>(std::chrono::seconds {5}, platform.budget.value_or(std::chrono::seconds {10}));
+      // Each query takes 3.825 s, or stops at its own deadline: two leave 100 ms of the 8 s.
+      const auto took = std::chrono::milliseconds {3825};
+      clock = platform.until ? std::min(clock + took, std::max(clock, *platform.until)) : clock + took;
       if (reads == 1) {
         other = std::async(std::launch::async, [&] {
           return manager.holders();
@@ -2934,7 +2942,10 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   end(lease);
   platform.each_read = nullptr;
   EXPECT_LE(reads, 3) << "about settle_time on the clock, not settle_time / settle_step queries";
-  EXPECT_LE(clock - written, manager_t::settle_time) << "Sol S4: a query started near the deadline stops at it";
+  EXPECT_LE(clock - written, manager_t::settle_time) << "Sol S4: a query or pause started near the deadline stops at it";
+  ASSERT_FALSE(platform.untils.empty());
+  EXPECT_EQ(platform.untils.front(), written + manager_t::settle_time) << "each query is given the deadline itself";
+  for (const auto &wait : pauses) EXPECT_LE(wait, manager_t::settle_step);
   EXPECT_FALSE(held) << "the manager's lock isn't held while KScreen is asked";
   EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "then KWin's own check of the output";
 }
@@ -2975,8 +2986,48 @@ TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
   window_t max_placed {"w", "Virtual-1", 0, 0, 2259, 1271};
   window_t max_now {"w", "A", 0, 0, 2560, 1600};
   max_placed.fitted = max_now.fitted = true;
-  EXPECT_TRUE(evacuated(max_placed, max_now, on));
+  // Sol S1 (round 3): a fitted window's reads can't tell KWin's fitting from its user's snap or
+  // maximise, so it's left where it is.
+  EXPECT_FALSE(evacuated(max_placed, max_now, on));
   EXPECT_FALSE(evacuated(max_placed, {"w", "A", 0, 0, 2560, 1600}, on)) << "no longer fitted: its user's";
+  window_t snapped {"w", "A", 100, 50, 800, 600};
+  snapped.fitted = true;
+  EXPECT_FALSE(evacuated(placed, snapped, on)) << "the same geometry, fitted since: its user's";
+  // A change of fitted state alone is a move.
+  EXPECT_FALSE(same_place(placed, snapped));
+}
+
+TEST_F(FrametopWindowReturn, AMaximisedWindowSnappedAfterItsVirtualMonitorGoesIsLeft) {
+  // Sol S1 (round 3): KWin had w1 maximised on the virtual monitor; the cleanup takes the monitor
+  // away and KWin fits w1 on A, and its user snaps it to A's left half before the next read.
+  platform.evacuate_to = "Virtual-1";
+  platform.wins = {{"w1", "B", 0, 0, 2560, 1600, true}};
+  virtual_monitor("Virtual-1");
+  host_restore = [this] {
+    platform.turn_off("Virtual-1");
+    platform.window("w1") = {"w1", "A", 0, 0, 1280, 1600, true};
+  };
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "Virtual-1");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", {"w1", "A", 0, 0, 1280, 1600, true})) << "left where its user snapped it";
+}
+
+TEST_F(FrametopWindowReturn, AWindowWhoseFittedStateChangedBetweenReadsIsLeft) {
+  // Its user maximises w1 on A after KWin moved it there (the same frame by chance): a move.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "A");
+  platform.window("w1").fitted = true;
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_EQ(platform.window("w1").output, "A");
 }
 
 TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {

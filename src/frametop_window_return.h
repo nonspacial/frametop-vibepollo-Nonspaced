@@ -55,13 +55,14 @@ namespace frametop_monitors {
 
   /// Whether a window last seen at `placed` is now (`now`) where KWin 6.8 puts a window whose output
   /// went (Window::checkWorkspacePosition): `placed`'s output isn't among `on` any more, and it's on
-  /// one that is, fitted there if it was fitted, else the same size at the same place from that
-  /// output's top left, pulled back in where that's past its edge (checkOffscreenPosition). Anything
-  /// else is a move by its user.
+  /// one that is, the same size at the same place from that output's top left, pulled back in where
+  /// that's past its edge (checkOffscreenPosition), and neither read fitted. A fitted window's reads
+  /// can't tell KWin fitting it from its user snapping or maximising it, and anything that can't be
+  /// told is its user's: it stays where it is.
   inline bool evacuated(const window_t &placed, const window_t &now, const outputs_t &on) {
     const auto there = on.find(now.output);
     if (now.id != placed.id || on.contains(placed.output) || there == on.end()) return false;
-    if (placed.fitted || now.fitted) return placed.fitted && now.fitted;
+    if (placed.fitted || now.fitted) return false;
     const auto near = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
@@ -77,13 +78,14 @@ namespace frametop_monitors {
            near(now.y, kept_in(placed.y, placed.height, there->second.height));
   }
 
-  /// Whether two places are the same window in the same place: the same output, and the geometry
-  /// within a logical pixel each way (KWin's geometry is fractional at fractional scales).
+  /// Whether two places are the same window in the same place: the same output, the same fitted
+  /// state, and the geometry within a logical pixel each way (KWin's geometry is fractional at
+  /// fractional scales).
   inline bool same_place(const window_t &a, const window_t &b) {
     const auto near = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
-    return a.id == b.id && a.output == b.output && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) &&
+    return a.id == b.id && a.output == b.output && a.fitted == b.fitted && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) &&
            near(a.height, b.height);
   }
 

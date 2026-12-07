@@ -1145,10 +1145,10 @@ namespace frametop_monitors {
     const auto deadline = clock() + settle_time;
     std::optional<inventory_t> now;
     for (std::int64_t i = 0; i < settle_time / settle_step && clock() < deadline; ++i) {
-      if (i) pause(settle_step);
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock());
-      if (left <= std::chrono::milliseconds::zero()) break;
-      if (auto read = platform_.inventory_within(left)) {  // the query stops at the deadline too
+      // (the pause never past the deadline either)
+      if (i) pause(std::min(settle_step, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock())));
+      if (clock() >= deadline) break;
+      if (auto read = platform_.inventory_until(deadline)) {  // the query stops at the deadline too
         now = std::move(read);
         if (settled(*now)) break;
       }

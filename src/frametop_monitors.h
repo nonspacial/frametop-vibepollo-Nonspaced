@@ -91,9 +91,9 @@ namespace frametop_monitors {
     virtual bool keeps_desk_layout() const {
       return false;
     }
-    /// As inventory(), its query giving up after `budget` where it can be told to (a read-only
-    /// query's own timeout).
-    virtual std::optional<inventory_t> inventory_within(std::chrono::milliseconds) {
+    /// As inventory(), its query giving up at `deadline` where it can be told to (a read-only
+    /// query's own deadline: its reply timer can't start late and run past it).
+    virtual std::optional<inventory_t> inventory_until(std::chrono::steady_clock::time_point) {
       return inventory();
     }
     /// The desktop's windows (KWin's, where keeps_desk_layout), each on its output

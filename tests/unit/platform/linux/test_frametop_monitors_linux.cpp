@@ -386,11 +386,16 @@ TEST(FrametopKWinWindows, TheWindowsAreReadFromTheScriptsAnswer) {
 TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
   const window_move_t move {{id1, "HDMI-A-1", 200, 100, 1000, 700}, {id1, "DP-2", -20, 30, 1000, 700}};
   const auto word = kw::move_argument(move);
-  EXPECT_EQ(word, id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700");
+  EXPECT_EQ(word, id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0");
   const auto back = kw::parse_move(word);
   ASSERT_TRUE(back);
   EXPECT_TRUE(same_place(back->from, move.from));
   EXPECT_TRUE(same_place(back->to, move.to));
+  auto fitted = move;
+  fitted.from.fitted = true;
+  ASSERT_TRUE(kw::parse_move(kw::move_argument(fitted)));
+  EXPECT_TRUE(kw::parse_move(kw::move_argument(fitted))->from.fitted) << "its fitted state is checked too";
+  EXPECT_FALSE(kw::parse_move(id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|2"));
   // Nothing but an id, connector names and integers is carried, on either side.
   EXPECT_EQ(kw::move_argument({{id1, "DP-2'+x", 0, 0, 1, 1}, {id1, "DP-2", 0, 0, 1, 1}}), "");
   EXPECT_EQ(kw::move_argument({{id1, "DP-2", 0, 0, 1, 1}, {id2, "DP-2", 0, 0, 1, 1}}), "") << "not the same window";
@@ -398,12 +403,13 @@ TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
                           "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1",
                           "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|0",
                           "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0x1|0|1|1|DP-2|0|0|1|1",
-                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|"}) {
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1"}) {
     EXPECT_FALSE(kw::parse_move(bad)) << bad;
   }
   // The script gets them as JSON data, in ASCII.
   const auto script = kw::script(std::vector<window_move_t> {move}, ":1.42");
-  EXPECT_NE(script.find("\"to\":{\"height\":700,\"output\":\"DP-2\",\"width\":1000,\"x\":-20,\"y\":30}"), std::string::npos);
+  EXPECT_NE(script.find("\"to\":{\"fitted\":false,\"height\":700,\"output\":\"DP-2\",\"width\":1000,\"x\":-20,\"y\":30}"), std::string::npos);
   EXPECT_NE(script.find("callDBus(\":1.42\","), std::string::npos);
   EXPECT_NE(kw::script(std::nullopt, ":1.42").find("var request={};"), std::string::npos) << "a list";
 }
@@ -443,18 +449,18 @@ TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
   EXPECT_NE(kscreen::platform_t(nullptr, never_virtual).move_windows({moves[0]}), "");
 }
 
-TEST(FrametopKWinWindows, AReadWithABudgetGivesKScreensQueryThatBudget) {
-  // Sol S4: the windows' wait passes what's left of its deadline to the query itself.
+TEST(FrametopKWinWindows, AReadWithADeadlineGivesKScreensQueryThatDeadline) {
+  // Sol S4: the windows' wait passes its deadline to the query itself.
   struct link_t: kscreen::link_t {
-    std::vector<std::optional<std::chrono::milliseconds>> asked;
+    std::vector<std::optional<std::chrono::steady_clock::time_point>> asked;
 
     std::optional<json> query() override {
       asked.push_back(std::nullopt);
       return json {{"outputs", json::array()}};
     }
 
-    std::optional<json> query_within(std::chrono::milliseconds budget) override {
-      asked.push_back(budget);
+    std::optional<json> query_until(std::chrono::steady_clock::time_point deadline) override {
+      asked.push_back(deadline);
       return json {{"outputs", json::array()}};
     }
 
@@ -466,9 +472,10 @@ TEST(FrametopKWinWindows, AReadWithABudgetGivesKScreensQueryThatBudget) {
   auto owned = std::make_unique<link_t>();
   auto *link = owned.get();
   kscreen::platform_t platform(std::move(owned), never_virtual);
-  EXPECT_TRUE(platform.inventory_within(std::chrono::milliseconds {2750}));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {2750};
+  EXPECT_TRUE(platform.inventory_until(deadline));
   EXPECT_TRUE(platform.inventory());
   ASSERT_EQ(link->asked.size(), 2u);
-  EXPECT_EQ(link->asked[0], std::chrono::milliseconds {2750});
+  EXPECT_EQ(link->asked[0], deadline);
   EXPECT_FALSE(link->asked[1]);
 }

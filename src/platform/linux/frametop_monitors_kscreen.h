@@ -35,8 +35,8 @@ namespace platf::frametop_monitors_kscreen {
   struct link_t {
     virtual ~link_t() = default;
     virtual std::optional<nlohmann::json> query() = 0;
-    /// As query(), giving up after `budget`.
-    virtual std::optional<nlohmann::json> query_within(std::chrono::milliseconds) {
+    /// As query(), giving up at `deadline`.
+    virtual std::optional<nlohmann::json> query_until(std::chrono::steady_clock::time_point) {
       return query();
     }
     /// "" when applied, else why not.
@@ -56,7 +56,7 @@ namespace platf::frametop_monitors_kscreen {
                std::unique_ptr<windows_link_t> windows = nullptr);
     std::string backend() const override;
     std::optional<inventory_t> inventory() override;
-    std::optional<inventory_t> inventory_within(std::chrono::milliseconds budget) override;
+    std::optional<inventory_t> inventory_until(std::chrono::steady_clock::time_point deadline) override;
     std::string apply(const std::vector<target_t> &targets, const inventory_t &now) override;
     /// KScreen's place is the whole of it (position, scale, rotation, priority).
     bool keeps_desk_layout() const override;
