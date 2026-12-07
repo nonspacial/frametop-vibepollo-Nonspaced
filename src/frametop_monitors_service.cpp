@@ -91,16 +91,23 @@ namespace frametop_monitors::service {
         s->platform = platf::make_frametop_monitors();
         if (s->platform) {
           s->store.keeps_desk_layout = s->platform->keeps_desk_layout();
-          // Frametop's kept virtual monitors go with its session: only while none of its streams
-          // holds (checked again by the remover under the stream lifecycle gate).
+          // A session's end, on this host (nvhttp's hooks; none yet: nothing to do).
           manager_t::host_t host;
-          host.remove_virtual_monitors = [](const std::function<bool()> &still_wanted) {
+          host.release_virtual_monitors = [](const std::function<bool()> &still_wanted) {
             const auto hooks = current_host();
-            return !hooks.remove_virtual_monitors || hooks.remove_virtual_monitors(still_wanted);
+            return hooks.release_virtual_monitors ? hooks.release_virtual_monitors(still_wanted) : manager_t::release_t {};
           };
-          host.display_restores_done = [] {
+          host.cleanup_done = [](std::uint64_t ticket) {
             const auto hooks = current_host();
-            return !hooks.display_restores_done || hooks.display_restores_done();
+            return !hooks.cleanup_done || hooks.cleanup_done(ticket);
+          };
+          host.latest_cleanup = [] {
+            const auto hooks = current_host();
+            return hooks.latest_cleanup ? hooks.latest_cleanup() : 0;
+          };
+          host.retired = [](const std::vector<std::string> &outputs) {
+            const auto hooks = current_host();
+            return !hooks.retired || hooks.retired(outputs);
           };
           s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }
@@ -112,15 +119,16 @@ namespace frametop_monitors::service {
 
   void start() {
     auto *manager = instance()->manager.get();
-    if (!manager || manager->start()) return;
-    // Started before anyone logged in (after a crash or a reboot, then no login yet): keep
+    if (!manager || !manager->load()) return;
+    // Off the listeners' startup: the first try can wait for the host's own recovery. Then,
+    // started before anyone logged in (after a crash or a reboot, then no login yet), keep
     // trying until it's done or a stream takes over, every 15 s for half an hour, then each
     // minute (KDE keeps what was applied, so only this brings a monitor back there).
     std::thread([manager] {
       const auto slow_after = std::chrono::steady_clock::now() + 30min;
-      do {
+      while (!manager->start()) {
         std::this_thread::sleep_for(std::chrono::steady_clock::now() < slow_after ? 15s : 60s);
-      } while (!manager->start());
+      }
     }).detach();
   }
 
@@ -128,9 +136,14 @@ namespace frametop_monitors::service {
     if (auto *manager = instance()->manager.get()) manager->shut_down();
   }
 
-  std::shared_lock<std::shared_mutex> admit() {
+  std::string launch_refusal() {
     auto *manager = instance()->manager.get();
-    return manager ? manager->admit() : std::shared_lock<std::shared_mutex> {};
+    return manager ? manager->launch_refusal() : std::string {};
+  }
+
+  bool session_owns_virtual_monitor(const std::string &client_name) {
+    auto *manager = instance()->manager.get();
+    return manager && is_frametop_client(client_name) && manager->session_owns_virtual_monitors();
   }
 
   std::shared_ptr<void> hold(std::string *refused) {

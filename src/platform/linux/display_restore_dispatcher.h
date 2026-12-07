@@ -41,7 +41,7 @@ namespace platf::linux_private_display {
       std::lock_guard lock {mutex_};
       last_generation_ = std::max(last_generation_, generation);
       if (pending_ && pending_->generation <= generation) pending_.reset();
-      cv_.notify_all();
+      cv_.notify_all();  // a wait_settled() for a dropped request is over
     }
 
     void drain() {
@@ -49,10 +49,15 @@ namespace platf::linux_private_display {
       cv_.wait(lock, [&] { return !pending_ && !executing_; });
     }
 
-    // As drain(), for at most `timeout`; true once nothing is queued or running.
-    bool drain_for(std::chrono::milliseconds timeout) {
+    // Frametop's desk layout: waits at most `timeout` for the work submitted as `generation`
+    // to have run or been dropped. A later submission carries an earlier one's work, so that
+    // counts until it has run too; an older task still running after `generation` was
+    // cancelled aborts on its own generation check, and doesn't count.
+    bool wait_settled(std::uint64_t generation, std::chrono::milliseconds timeout) {
       std::unique_lock lock {mutex_};
-      return cv_.wait_for(lock, timeout, [&] { return !pending_ && !executing_; });
+      return cv_.wait_for(lock, timeout, [&] {
+        return !(pending_ && pending_->generation >= generation) && !(executing_ && executing_generation_ >= generation);
+      });
     }
 
     // Called by the owning host shutdown thread, after closing mutation admission.
@@ -88,6 +93,7 @@ namespace platf::linux_private_display {
         auto task = std::move(pending_->task);
         pending_.reset();
         executing_ = true;
+        executing_generation_ = generation;
         lock.unlock();
         try {
           task(stop);
@@ -109,6 +115,7 @@ namespace platf::linux_private_display {
     std::uint64_t last_generation_ {0};
     bool stopping_ {false};
     bool executing_ {false};
+    std::uint64_t executing_generation_ {0};
     std::jthread worker_;
   };
 }  // namespace platf::linux_private_display

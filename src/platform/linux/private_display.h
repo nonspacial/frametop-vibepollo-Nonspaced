@@ -101,9 +101,12 @@ namespace platf::linux_private_display {
   /** Generation-fenced delayed restore with a lifecycle-specific diagnostic reason. */
   void schedule_revert(std::chrono::milliseconds delay, std::string reason);
   void cancel_scheduled_revert();
-  /// Frametop's desk layout is written after the restores queued here: waits up to `timeout`
-  /// for none to be queued or running. Call without the stream lifecycle gate (they take it).
-  bool wait_restores_idle(std::chrono::milliseconds timeout);
+  /// Frametop's desk layout is written after the display cleanup it asked for. The ticket of
+  /// the newest cleanup dispatched (or cancelled) so far: 0 for none.
+  std::uint64_t cleanup_ticket();
+  /// Waits up to `timeout` for the cleanup `ticket` to have run or been dropped. Call without
+  /// the stream lifecycle gate (the cleanup takes it).
+  bool wait_cleanup(std::uint64_t ticket, std::chrono::milliseconds timeout);
 
   /** Drain standalone restoration or cancel pending machine-host work before teardown. */
   void shutdown_restore_worker(bool drain);

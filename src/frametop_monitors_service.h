@@ -9,7 +9,6 @@
 
 #include <functional>
 #include <memory>
-#include <shared_mutex>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -20,17 +19,22 @@ namespace platf {
 }  // namespace platf
 
 namespace frametop_monitors::service {
-  /// At startup: puts back what a previous run left changed, trying again for a while if the
-  /// desktop isn't there yet.
+  /// At startup: reads the saved state now, and if a previous run left something to put back,
+  /// does that on its own thread (off the listeners' startup), trying again for a while if the
+  /// desktop isn't there yet. Frametop's launches are refused until it's done.
   void start();
 
   /// At a clean shutdown, after the streams: every monitor back as it was (KDE and Windows keep
   /// what was applied after Vibepollo exits).
   void stop();
 
-  /// A launch's admission (manager_t::admit), taken before the stream lifecycle gate; empty
-  /// where monitors can't be changed.
-  std::shared_lock<std::shared_mutex> admit();
+  /// Why a Frametop launch can't start now (manager_t::launch_refusal), "" if it can; asked
+  /// before the stream lifecycle gate, for Frametop's clients only.
+  std::string launch_refusal();
+
+  /// Whether `client_name`'s virtual monitor belongs to a live (or ending) Frametop session:
+  /// then only the session's end releases it ("Disconnect Monitor" and the Web UI only stop it).
+  bool session_owns_virtual_monitor(const std::string &client_name);
 
   /// A Frametop stream's hold on the plan; nullptr where monitors can't be changed, or with
   /// *refused when its connect couldn't make the desk layout safe (the launch is refused).

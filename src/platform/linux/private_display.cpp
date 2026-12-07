@@ -3134,8 +3134,12 @@ namespace platf::linux_private_display {
     manager.restore_dispatcher.cancel(generation);
   }
 
-  bool wait_restores_idle(const std::chrono::milliseconds timeout) {
-    return state().restore_dispatcher.drain_for(timeout);
+  std::uint64_t cleanup_ticket() {
+    return state().cleanup_generation.load(std::memory_order_acquire);
+  }
+
+  bool wait_cleanup(const std::uint64_t ticket, const std::chrono::milliseconds timeout) {
+    return !ticket || state().restore_dispatcher.wait_settled(ticket, timeout);
   }
 
   void shutdown_restore_worker(bool drain) {

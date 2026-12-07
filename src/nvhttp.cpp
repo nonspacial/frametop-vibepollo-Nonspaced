@@ -4992,12 +4992,25 @@ namespace nvhttp {
             tree.put("root.<xmlattr>.status_message", "Remote session generation is no longer owned by this caller");
             return;
           }
+          // A Frametop session's virtual monitor: only the session's end releases it, with its
+          // cleanup and the desk layout; this stops its stream and asks for that end.
+          const bool session_owns = role == remote_session::role_e::monitor &&
+                                    frametop_monitors::service::session_owns_virtual_monitor(request_client_identity.name);
           (void) rtsp_stream::disconnect_remote_role_session(
             request_client_identity.uuid,
             role,
             *generation,
             false
           );
+          if (session_owns) {
+            frametop_monitors::service::disconnected_monitor(request_client_identity.name);
+            const auto completion = *remote_session::successful_control_completion(synthetic_control);
+            tree.put("root.resume", 0);
+            tree.put("root.<xmlattr>.status_code", completion.status_code);
+            tree.put("root.<xmlattr>.status_message", std::string {completion.status_message});
+            tree.put("root.gamesession", 0);
+            return;
+          }
           if (role == remote_session::role_e::monitor) {
             if (!remote_session::release_monitor(
               request_client_identity.uuid,
@@ -5017,8 +5030,6 @@ namespace nvhttp {
             cleanup_virtual_display_if_idle();
           }
 #endif
-          // Frametop's clean exit: with none of its streams left, the desk layout comes back now.
-          if (role == remote_session::role_e::monitor) frametop_monitors::service::disconnected_monitor(request_client_identity.name);
           const auto completion = *remote_session::successful_control_completion(synthetic_control);
           tree.put("root.resume", 0);
           tree.put("root.<xmlattr>.status_code", completion.status_code);
@@ -7340,12 +7351,17 @@ launch_session->exact_target_hold.reset();
   }
 
   namespace {
-    // A Frametop session ended (frametop_monitors): the Remote Monitors its clients keep go,
-    // while `still_wanted` holds under the stream lifecycle gate (no Frametop stream came back).
-    // Stock clients keep theirs for Resume. True when none is left.
-    bool remove_frametop_virtual_monitors(const std::function<bool()> &still_wanted) {
+    // Step 1 of a Frametop session's end (frametop_monitors::manager_t::put_back, its only
+    // caller): under the stream lifecycle gate, if `still_wanted` there (no Frametop stream came
+    // back), the Remote Monitors Frametop's clients keep are released, then the host's display
+    // cleanup is dispatched for them. Stock clients keep theirs for Resume.
+    frametop_monitors::manager_t::release_t release_frametop_virtual_monitors(const std::function<bool()> &still_wanted) {
+      frametop_monitors::manager_t::release_t result;
       host_stream_control::activity_guard_t activity;
-      if (!activity) return false;
+      if (!activity) {
+        result.released = false;
+        return result;
+      }
       std::vector<remote_role_owner_t> monitors;
       {
         std::lock_guard lock {remote_role_owners_mutex};
@@ -7363,37 +7379,105 @@ launch_session->exact_target_hold.reset();
       std::erase_if(monitors, [&](const remote_role_owner_t &owner) {
         return !frametop_monitors::is_frametop_owner(owner.client_uuid, paired);
       });
-      if (monitors.empty()) return true;
       std::unique_lock lifecycle_lock {stream_lifecycle_mutex()};
-      if (still_wanted && !still_wanted()) return true;  // a Frametop stream came back meanwhile
-      bool all = true;
+      if (still_wanted && !still_wanted()) {
+        result.current = false;
+        return result;
+      }
+      if (monitors.empty()) return result;
       for (const auto &owner : monitors) {
         // As disconnect_client: only the generation seen, never a newer launch's.
         if (remote_owner_generation(owner.client_uuid, remote_session::role_e::monitor) != owner.generation) continue;
+        const auto output = remote_session::monitor_runtime_snapshot(owner.client_uuid, owner.generation).output;
         if (remote_session::release_monitor(owner.client_uuid, owner.generation, "Frametop's session ended")) {
           forget_remote_owner(owner.client_uuid, remote_session::role_e::monitor, owner.generation);
+          if (!output.empty()) result.outputs.push_back(output);  // step 3 confirms it's retired
         } else {
-          all = false;
+          result.released = false;
         }
       }
   #if defined(_WIN32) || defined(__linux__)
       cleanup_virtual_display_if_idle_locked();
   #endif
-      return all;
+  #ifdef __linux__
+      // The ticket of the cleanup that may have just dispatched (or the newest before it).
+      result.cleanup = platf::linux_private_display::cleanup_ticket();
+  #endif
+      return result;
+    }
+
+    // Step 3: each output is gone from KScreen's configuration, disconnected or off.
+    bool frametop_outputs_retired(const std::vector<std::string> &outputs) {
+  #ifdef __linux__
+      const auto configuration = platf::linux_private_display::kscreen_configuration();
+      if (!configuration || !configuration->is_object() || !configuration->contains("outputs") ||
+          !(*configuration)["outputs"].is_array()) {
+        return false;
+      }
+      for (const auto &output : (*configuration)["outputs"]) {
+        if (!output.is_object()) continue;
+        const auto name = output.value("name", std::string {});
+        if (std::find(outputs.begin(), outputs.end(), name) == outputs.end()) continue;
+        if (output.value("connected", false) && output.value("enabled", false)) return false;
+      }
+  #endif
+      return true;
+    }
+
+    // A paired client's name, by uuid ("" for none).
+    std::string paired_client_name(std::string_view uuid) {
+      std::lock_guard lock {client_mutex};
+      for (const auto &named : client_root.named_devices) {
+        if (named && named->uuid == uuid) return named->name;
+      }
+      return {};
+    }
+
+    // A Frametop launch (its client, or a frametopDisplay launch) while its last session's end
+    // or a previous run's desk layout isn't settled: refused at once with a 503, before the
+    // stream lifecycle gate those take. Nothing waits here; stock clients don't come here.
+    bool refuse_unsettled_frametop_launch(const resp_https_t &response, const req_https_t &request, const args_t &args) {
+      const auto verified = get_verified_cert(request);
+      const auto who = resolve_client_identity(request, verified);
+      if (!frametop_monitors::is_frametop_client(who.name) &&
+          get_arg(args, std::string {remote_session::display_launch_arg}.c_str(), "").empty()) {
+        return false;
+      }
+      const auto refused = frametop_monitors::service::launch_refusal();
+      if (refused.empty()) return false;
+      BOOST_LOG(info) << "Frametop launch refused for now: " << refused;
+      pt::ptree tree;
+      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+      std::ostringstream data;
+      pt::write_xml(data, tree);
+      response->write(data.str());
+      response->close_connection_after_response = true;
+      return true;
     }
   }  // namespace
 
   void register_frametop_host() {
     frametop_monitors::service::set_host({
-      .remove_virtual_monitors = remove_frametop_virtual_monitors,
-      .display_restores_done = [] {
-#ifdef __linux__
-        // The restore an idle cleanup or a restart's recovery queued runs before the desk layout.
-        return platf::linux_private_display::wait_restores_idle(std::chrono::seconds {30});
-#else
+      .release_virtual_monitors = release_frametop_virtual_monitors,
+      .cleanup_done = [](std::uint64_t ticket) {
+  #ifdef __linux__
+        // Without the lifecycle gate: the cleanup takes it.
+        return platf::linux_private_display::wait_cleanup(ticket, std::chrono::seconds {30});
+  #else
         return true;
-#endif
+  #endif
       },
+      .latest_cleanup = []() -> std::uint64_t {
+  #ifdef __linux__
+        return platf::linux_private_display::cleanup_ticket();
+  #else
+        return 0;
+  #endif
+      },
+      .retired = frametop_outputs_retired,
     });
   }
 
@@ -7677,9 +7761,9 @@ launch_session->exact_target_hold.reset();
           return;
         }
 
-        // Frametop: a session's end (its virtual monitors removed, its desk layout written) is
-        // one step a launch waits for, before the lifecycle gate that step takes too.
-        const auto frametop_admission = frametop_monitors::service::admit();
+        // Frametop: refused at once while its last session's end or the previous run's desk
+        // layout isn't settled (they take the lifecycle gate; nothing waits for them here).
+        if (refuse_unsettled_frametop_launch(resp, req, args)) return;
         const auto lifecycle_wait_started = std::chrono::steady_clock::now();
         auto lifecycle_lock = acquire_stream_start_lifecycle_lock();
         const auto lifecycle_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -7713,9 +7797,8 @@ launch_session->exact_target_hold.reset();
         BOOST_LOG(info) << "NVHTTP Resume trace #" << trace_id
                         << " acquired launch request mutex after " << request_lock_wait << " ms.";
         (void) proc::proc.running();
-        // Frametop: a session's end (its virtual monitors removed, its desk layout written) is
-        // one step a launch waits for, before the lifecycle gate that step takes too.
-        const auto frametop_admission = frametop_monitors::service::admit();
+        // Frametop: as /launch.
+        if (refuse_unsettled_frametop_launch(resp, req, req->parse_query_string())) return;
         const auto lifecycle_wait_started = std::chrono::steady_clock::now();
         auto lifecycle_lock = acquire_stream_start_lifecycle_lock();
         const auto lifecycle_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -7946,6 +8029,7 @@ launch_session->exact_target_hold.reset();
     if (!activity) return false;
     auto session = rtsp_stream::find_session(uuid);
     if (session) {
+      stream::session::mark_ended_by_host(*session);  // the Web UI's Disconnect: meant, not lost
       stop_session(*session, graceful);
       return true;
     }
@@ -7958,7 +8042,9 @@ launch_session->exact_target_hold.reset();
     // Capture the generation before stopping transport. The join path may
     // retain it for Resume, while a newer launch admitted after this point
     // must never be released by this disconnect request.
-    const auto monitor_generation = config::video.remote_monitor_disconnect_on_client_disconnect ?
+    // A Frametop session's virtual monitor is its end's to release: this only stops the stream.
+    const auto monitor_generation = config::video.remote_monitor_disconnect_on_client_disconnect &&
+                                        !frametop_monitors::service::session_owns_virtual_monitor(paired_client_name(uuid)) ?
                                       remote_owner_generation(uuid, remote_session::role_e::monitor) :
                                       std::nullopt;
     const auto disconnect = rtsp_stream::disconnect_client_sessions_with_result(uuid, true);
