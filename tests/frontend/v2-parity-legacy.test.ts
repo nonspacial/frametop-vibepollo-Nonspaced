@@ -36,8 +36,15 @@ afterEach(() => {
   setActivePinia(undefined);
 });
 
-function mountAudioVideo(platform: string) {
-  const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' }, platform);
+const remoteMonitorLabels: Record<string, string> = {
+  remote_monitor_mute_audio: 'Mute audio on Remote Monitor',
+  remote_monitor_disconnect_on_stream_end: 'Disconnect when the Remote Monitor stream ends',
+  remote_monitor_disconnect_on_client_disconnect: 'Disconnect with the client',
+  remote_monitor_terminate_on_first_request: 'Terminate on the first request',
+};
+
+function mountAudioVideo(platform: string, config: Record<string, unknown> = {}) {
+  const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client', ...config }, platform);
   const wrapper = mount(AudioVideo, {
     global: {
       plugins: plugins(pinia),
@@ -71,23 +78,15 @@ describe('legacy configuration behavior', () => {
     await windows.unmount();
   });
 
-  it('renders the Remote Monitor options on Windows and Linux and saves them to the config API', async () => {
-    const labels: Record<string, string> = {
-      remote_monitor_mute_audio: 'Mute audio on Remote Monitor',
-      remote_monitor_disconnect_on_stream_end: 'Disconnect when the Remote Monitor stream ends',
-      remote_monitor_disconnect_on_client_disconnect: 'Disconnect with the client',
-      remote_monitor_terminate_on_first_request: 'Terminate on the first request',
-    };
-    const post = vi.spyOn(http, 'post').mockResolvedValue({ status: 200, data: {} } as never);
+  it('renders the Remote Monitor options on Windows and Linux and autosaves them to the config API', async () => {
     const patch = vi.spyOn(http, 'patch').mockResolvedValue({ status: 200, data: {} } as never);
 
     for (const platform of ['linux', 'windows']) {
-      post.mockClear();
       patch.mockClear();
       const { store, wrapper } = mountAudioVideo(platform);
       expect(wrapper.text(), `${platform}: options block`).toContain('Remote Monitor options');
       const checkboxes = wrapper.findAllComponents(NCheckbox);
-      for (const [key, label] of Object.entries(labels)) {
+      for (const [key, label] of Object.entries(remoteMonitorLabels)) {
         const checkbox = checkboxes.find((item) => item.text().includes(label));
         expect(checkbox, `${platform}: ${key} checkbox`).toBeDefined();
         expect(store.config[key], `${platform}: ${key} default`).toBe(false);
@@ -95,15 +94,12 @@ describe('legacy configuration behavior', () => {
         expect(store.config[key], `${platform}: ${key} after ticking`).toBe(true);
       }
 
-      expect(await store.save(), `${platform}: save result`).toBe(true);
-      const sent = Object.assign(
-        {},
-        ...patch.mock.calls.map((call) => call[1] as Record<string, unknown>),
-        ...post.mock.calls.map((call) => call[1] as Record<string, unknown>),
-      );
-      expect(post.mock.calls.every((call) => call[0] === '/api/config'), `${platform}: save endpoint`).toBe(true);
-      for (const key of Object.keys(labels)) {
-        expect(sent[key], `${platform}: ${key} in save payload`).toBe(true);
+      expect(await store.flushPatchQueue(), `${platform}: flush result`).toBe(true);
+      expect(patch, `${platform}: one PATCH`).toHaveBeenCalledTimes(1);
+      const [url, body] = patch.mock.calls[0] as [string, Record<string, unknown>];
+      expect(url, `${platform}: PATCH endpoint`).toBe('/api/config');
+      for (const key of Object.keys(remoteMonitorLabels)) {
+        expect(body[key], `${platform}: ${key} in PATCH body`).toBe(true);
       }
       await wrapper.unmount();
     }
@@ -111,6 +107,29 @@ describe('legacy configuration behavior', () => {
     const { wrapper: macos } = mountAudioVideo('macos');
     expect(macos.text(), 'macos: options block').not.toContain('Remote Monitor options');
     await macos.unmount();
+  });
+
+  it('renders a persisted "enabled" Remote Monitor option as checked and one click turns it off', async () => {
+    const patch = vi.spyOn(http, 'patch').mockResolvedValue({ status: 200, data: {} } as never);
+    const key = 'remote_monitor_disconnect_on_client_disconnect';
+    const { store, wrapper } = mountAudioVideo('linux', { [key]: 'enabled' });
+    const checkbox = wrapper
+      .findAllComponents(NCheckbox)
+      .find((item) => item.text().includes(remoteMonitorLabels[key]));
+    expect(checkbox, 'checkbox').toBeDefined();
+    expect(store.config[key], 'normalised store value').toBe(true);
+    expect(checkbox.props('checked'), 'rendered checked').toBe(true);
+
+    await checkbox.vm.$emit('update:checked', false);
+    expect(store.config[key], 'store value after click').toBe(false);
+    expect(await store.flushPatchQueue(), 'flush result').toBe(true);
+    expect(patch, 'one PATCH').toHaveBeenCalledTimes(1);
+    const [url, body] = patch.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url, 'PATCH endpoint').toBe('/api/config');
+    // false is the default, so the store sends null and the host removes the key.
+    expect(Object.prototype.hasOwnProperty.call(body, key), 'key in PATCH body').toBe(true);
+    expect(body[key], 'PATCH resets the key to its false default').toBeNull();
+    await wrapper.unmount();
   });
 
   it('renders Linux limiter choices and connects provider and MangoHUD method controls to config', async () => {

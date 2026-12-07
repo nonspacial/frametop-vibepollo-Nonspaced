@@ -18,7 +18,9 @@ const { t } = useI18n();
 const store = useConfigStore();
 const { config, isWindows10Host } = storeToRefs(store);
 const platform = computed(() => (config.value as any)?.platform || '');
-const isWindowsOrLinux = computed(() => platform.value === 'windows' || platform.value === 'linux');
+const showRemoteMonitorOptions = computed(
+  () => platform.value === 'windows' || platform.value === 'linux',
+);
 const ddConfigDisabled = computed(
   () => (config.value as any)?.dd_configuration_option === 'disabled',
 );
@@ -478,7 +480,7 @@ function selectVirtualDisplayLayout(v: unknown) {
               class="mt-4 rounded-lg border border-dark/10 bg-surface/20 p-3 dark:border-light/10 sm:p-4"
             >
               <ConfigFieldRenderer
-                v-if="isWindowsOrLinux"
+                v-if="platform === 'windows' || platform === 'linux'"
                 setting-key="virtual_display_max_clients"
                 v-model="config.virtual_display_max_clients"
                 class="mb-3"
@@ -496,7 +498,7 @@ function selectVirtualDisplayLayout(v: unknown) {
             </div>
 
             <div
-              v-if="isWindowsOrLinux"
+              v-if="showRemoteMonitorOptions"
               class="mt-4 rounded-lg border border-dark/10 bg-surface/20 p-3 dark:border-light/10 sm:p-4"
             >
               <div class="text-sm font-semibold">
