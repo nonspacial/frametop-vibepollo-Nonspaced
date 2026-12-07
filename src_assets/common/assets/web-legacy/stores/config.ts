@@ -704,6 +704,11 @@ export const useConfigStore = defineStore('config', () => {
       'realtime_stats_show_session_history',
       'rtx_hdr',
       'rtx_hdr_force_sdr',
+      'remote_monitor_mute_audio',
+      'remote_monitor_disconnect_on_stream_end',
+      'remote_monitor_disconnect_on_client_disconnect',
+      'remote_monitor_terminate_on_first_request',
+      'remote_monitor_confirm_app_replacement',
     ];
     const allBoolKeys = playniteBoolKeys.concat(otherBoolKeys);
     const toBool = (v: any): boolean | null => {
