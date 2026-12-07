@@ -676,8 +676,10 @@ namespace stream {
     bool input_only {};
     bool audio_disabled {};
     std::atomic_bool client_disconnected {false};
-    // Frametop: no answer to pings (not a disconnect the client sent): its monitors wait the grace.
+    // Frametop: how it ended. No answer to pings: lost. Ended by the host: clean. Anything else
+    // (an ENet disconnect, which ENet's own timeout looks like too) is unexplained.
     std::atomic_bool transport_lost {false};
+    std::atomic_bool ended_by_host {false};
 
     safe::mail_t mail;
 
@@ -4079,6 +4081,10 @@ namespace stream {
       return session.remote_role == role && (!generation || session.remote_role_generation == *generation);
     }
 
+    void mark_ended_by_host(session_t &session) {
+      session.ended_by_host.store(true, std::memory_order_release);
+    }
+
     void mark_client_disconnected(session_t &session) {
       session.client_disconnected.store(true, std::memory_order_release);
     }
@@ -4196,7 +4202,9 @@ namespace stream {
         if (remote_session::disconnect_monitor_after_stream(
               config::video.remote_monitor_disconnect_on_stream_end,
               config::video.remote_monitor_disconnect_on_client_disconnect,
-              client_disconnected)) {
+              client_disconnected,
+              // A Remote Monitor holds the plan only as Frametop's on KDE: its session ends it.
+              session.frametop_monitors_hold != nullptr)) {
           const auto reason = client_disconnected ? "Remote Monitor client disconnected" : "Remote Monitor stream ended";
           if (remote_session::release_monitor(session.device_uuid, session.remote_role_generation, reason)) {
             nvhttp::notify_remote_monitor_released(session.device_uuid, session.remote_role_generation);
@@ -4281,11 +4289,12 @@ namespace stream {
 
       session.display_power_guard.reset();
       if (session.frametop_monitors_hold) {
-        // A clean end (headset off, logout, the host's) puts the desk layout back at once if
-        // it's Frametop's last stream; a lost one waits the grace for a resume.
-        frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ?
-                                                  frametop_monitors::manager_t::end_e::lost :
-                                                  frametop_monitors::manager_t::end_e::clean);
+        // An end the host made puts the desk layout back at once if it's Frametop's last
+        // stream; a lost or unexplained one waits the grace for a resume.
+        using end_e = frametop_monitors::manager_t::end_e;
+        frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ? end_e::lost :
+                                                session.ended_by_host.load(std::memory_order_acquire) ? end_e::clean :
+                                                                                                         end_e::ambiguous);
       }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;

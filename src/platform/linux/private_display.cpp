@@ -3134,6 +3134,10 @@ namespace platf::linux_private_display {
     manager.restore_dispatcher.cancel(generation);
   }
 
+  bool wait_restores_idle(const std::chrono::milliseconds timeout) {
+    return state().restore_dispatcher.drain_for(timeout);
+  }
+
   void shutdown_restore_worker(bool drain) {
     auto &manager = state();
     // A passive recovery waiter must never keep standalone shutdown's drain
@@ -3345,7 +3349,12 @@ namespace platf::linux_private_display {
   }
 
   std::string kscreen_apply(const std::vector<std::string> &arguments) {
+    // A shutdown that preserves the displays fences mutations and reports them done: Frametop's
+    // desk layout must not count that as written (its record stays for the next process).
+    constexpr auto fenced = "the host is shutting down and keeps its displays as they are";
+    if (process_shutdown_preserve_requested()) return fenced;
     const auto result = run_doctor(arguments, true);
+    if (process_shutdown_preserve_requested()) return fenced;
     if (result.success) return {};
     return result.stderr_text.empty() ? std::string {"kscreen-doctor failed"} : result.stderr_text;
   }

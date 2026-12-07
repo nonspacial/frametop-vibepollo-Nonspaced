@@ -69,9 +69,14 @@ namespace frametop_monitors::service {
       BOOST_LOG(info) << "Frametop monitors: " << line;
     }
 
-    // How Frametop's virtual monitors are removed (nvhttp's, set before its listeners start).
-    std::mutex remover_mutex;
-    virtual_monitor_remover_fn remover;
+    // What the host does at a session's end (nvhttp's, set before its listeners start).
+    std::mutex host_mutex;
+    manager_t::host_t host_hooks;
+
+    manager_t::host_t current_host() {
+      std::lock_guard lock {host_mutex};
+      return host_hooks;
+    }
 
     struct service_t {
       std::unique_ptr<platform_t> platform;
@@ -88,17 +93,16 @@ namespace frametop_monitors::service {
           s->store.keeps_desk_layout = s->platform->keeps_desk_layout();
           // Frametop's kept virtual monitors go with its session: only while none of its streams
           // holds (checked again by the remover under the stream lifecycle gate).
-          auto remove = [s] {
-            virtual_monitor_remover_fn remove_now;
-            {
-              std::lock_guard lock {remover_mutex};
-              remove_now = remover;
-            }
-            return !remove_now || remove_now([s] {
-              return s->manager->holders() == 0;
-            });
+          manager_t::host_t host;
+          host.remove_virtual_monitors = [](const std::function<bool()> &still_wanted) {
+            const auto hooks = current_host();
+            return !hooks.remove_virtual_monitors || hooks.remove_virtual_monitors(still_wanted);
           };
-          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, remove);
+          host.display_restores_done = [] {
+            const auto hooks = current_host();
+            return !hooks.display_restores_done || hooks.display_restores_done();
+          };
+          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }
         return s;
       }();
@@ -124,20 +128,25 @@ namespace frametop_monitors::service {
     if (auto *manager = instance()->manager.get()) manager->shut_down();
   }
 
-  std::shared_ptr<void> hold() {
+  std::shared_lock<std::shared_mutex> admit() {
     auto *manager = instance()->manager.get();
-    return manager ? manager->hold() : nullptr;
+    return manager ? manager->admit() : std::shared_lock<std::shared_mutex> {};
   }
 
-  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name) {
+  std::shared_ptr<void> hold(std::string *refused) {
+    auto *manager = instance()->manager.get();
+    return manager ? manager->hold(refused) : nullptr;
+  }
+
+  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name, std::string *refused) {
     auto *manager = instance()->manager.get();
     if (!manager || !manager->keeps_desk_layout() || !is_frametop_client(client_name)) return nullptr;
-    return manager->hold();
+    return manager->hold(refused);
   }
 
-  void set_virtual_monitor_remover(virtual_monitor_remover_fn remove) {
-    std::lock_guard lock {remover_mutex};
-    remover = std::move(remove);
+  void set_host(manager_t::host_t host) {
+    std::lock_guard lock {host_mutex};
+    host_hooks = std::move(host);
   }
 
   void stream_ends(manager_t::end_e how) {

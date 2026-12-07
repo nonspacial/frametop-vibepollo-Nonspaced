@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <memory>
+#include <shared_mutex>
 #include <nlohmann/json.hpp>
 #include <string>
 
@@ -27,17 +28,21 @@ namespace frametop_monitors::service {
   /// what was applied after Vibepollo exits).
   void stop();
 
-  /// A Frametop stream's hold on the plan; nullptr where monitors can't be changed.
-  std::shared_ptr<void> hold();
+  /// A launch's admission (manager_t::admit), taken before the stream lifecycle gate; empty
+  /// where monitors can't be changed.
+  std::shared_lock<std::shared_mutex> admit();
+
+  /// A Frametop stream's hold on the plan; nullptr where monitors can't be changed, or with
+  /// *refused when its connect couldn't make the desk layout safe (the launch is refused).
+  std::shared_ptr<void> hold(std::string *refused = nullptr);
 
   /// A Remote Monitor stream's hold, for a client Frametop paired (is_frametop_client) where this
   /// owns the desk layout (KDE Plasma); nullptr for any other, so stock Resume is as it was.
-  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name);
+  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name, std::string *refused = nullptr);
 
-  /// How nvhttp removes the virtual monitors Frametop's clients keep: each one while
-  /// `still_wanted()` holds under the stream lifecycle gate; true when none is left.
-  using virtual_monitor_remover_fn = std::function<bool(const std::function<bool()> &still_wanted)>;
-  void set_virtual_monitor_remover(virtual_monitor_remover_fn remove);
+  /// What the host does at a Frametop session's end (manager_t::host_t), set by nvhttp before
+  /// its listeners start.
+  void set_host(manager_t::host_t host);
 
   /// A stream holding the plan ends (its teardown, before its hold goes): manager_t::stream_ends.
   void stream_ends(manager_t::end_e how);

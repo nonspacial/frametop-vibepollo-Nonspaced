@@ -5222,7 +5222,17 @@ namespace nvhttp {
             tree.put("root.<xmlattr>.status_message", requested_display + " is turned off while Frametop uses this host (its Remote Displays panel is off or missing)");
             return;
           }
-          if (plan_use == display_use_e::hold_first) launch_session->frametop_monitors_hold = frametop_monitors::service::hold();
+          // A connect that couldn't make the desk layout safe (KDE) refuses the launch, with nothing changed.
+          std::string refused;
+          if (plan_use == display_use_e::hold_first) {
+            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(&refused);
+            if (!refused.empty()) {
+            tree.put("root.resume", 0);
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+            return;
+            }
+          }
 #ifdef __linux__
           // An idle desktop may have blanked the display; wake it as a Remote Monitor does.
           // A Hyprland session has no display power control (its broker refuses
@@ -5284,7 +5294,13 @@ namespace nvhttp {
 #endif
           launch_session->remote_capture_output = *output;
           if (!launch_session->frametop_monitors_hold && plan_use != display_use_e::none) {
-            launch_session->frametop_monitors_hold = frametop_monitors::service::hold();
+            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(&refused);
+            if (!refused.empty()) {
+            tree.put("root.resume", 0);
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+            return;
+            }
 #if defined(_WIN32) || defined(__linux__)
             // The plan may just have changed the displays (Windows renumbers \\.\DISPLAYn).
             if (const auto again = existing_display_capture_output(display_id)) launch_session->remote_capture_output = *again;
@@ -5301,7 +5317,16 @@ namespace nvhttp {
           // the monitor is made: its connect records the desk layout first, and the plan's grace
           // after its last stream (none, if it ended cleanly) puts that back and removes the
           // virtual monitors.
-          launch_session->frametop_monitors_hold = frametop_monitors::service::hold_virtual_monitor(request_client_identity.name);
+          {
+            std::string refused;
+            launch_session->frametop_monitors_hold = frametop_monitors::service::hold_virtual_monitor(request_client_identity.name, &refused);
+            if (!refused.empty()) {
+              tree.put("root.resume", 0);
+              tree.put("root.<xmlattr>.status_code", 503);
+              tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+              return;
+            }
+          }
 #ifdef __linux__
           if (!monitor_profile || !monitor_profile->target) launch_session->display_power_guard = platf::display_power::acquire();
           if ((!monitor_profile || !monitor_profile->target) && !launch_session->display_power_guard) {
@@ -7358,10 +7383,22 @@ launch_session->exact_target_hold.reset();
     }
   }  // namespace
 
+  void register_frametop_host() {
+    frametop_monitors::service::set_host({
+      .remove_virtual_monitors = remove_frametop_virtual_monitors,
+      .display_restores_done = [] {
+#ifdef __linux__
+        // The restore an idle cleanup or a restart's recovery queued runs before the desk layout.
+        return platf::linux_private_display::wait_restores_idle(std::chrono::seconds {30});
+#else
+        return true;
+#endif
+      },
+    });
+  }
+
   void start() {
     platf::set_thread_name("nvhttp");
-    // Before the listeners: a Frametop session's end removes its virtual monitors through this.
-    frametop_monitors::service::set_virtual_monitor_remover(remove_frametop_virtual_monitors);
 #if defined(_WIN32) || defined(__linux__)
     // The listeners below can accept /launch as soon as they are started.
     // Install the concrete coordinator callbacks before exposing that route.
@@ -7640,6 +7677,9 @@ launch_session->exact_target_hold.reset();
           return;
         }
 
+        // Frametop: a session's end (its virtual monitors removed, its desk layout written) is
+        // one step a launch waits for, before the lifecycle gate that step takes too.
+        const auto frametop_admission = frametop_monitors::service::admit();
         const auto lifecycle_wait_started = std::chrono::steady_clock::now();
         auto lifecycle_lock = acquire_stream_start_lifecycle_lock();
         const auto lifecycle_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -7673,6 +7713,9 @@ launch_session->exact_target_hold.reset();
         BOOST_LOG(info) << "NVHTTP Resume trace #" << trace_id
                         << " acquired launch request mutex after " << request_lock_wait << " ms.";
         (void) proc::proc.running();
+        // Frametop: a session's end (its virtual monitors removed, its desk layout written) is
+        // one step a launch waits for, before the lifecycle gate that step takes too.
+        const auto frametop_admission = frametop_monitors::service::admit();
         const auto lifecycle_wait_started = std::chrono::steady_clock::now();
         auto lifecycle_lock = acquire_stream_start_lifecycle_lock();
         const auto lifecycle_wait = std::chrono::duration_cast<std::chrono::milliseconds>(

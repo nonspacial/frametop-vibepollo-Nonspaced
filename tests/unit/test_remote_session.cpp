@@ -347,6 +347,9 @@ TEST(RemoteSession, MonitorDisconnectPoliciesKeepStreamEndAndClientLossIndepende
   EXPECT_FALSE(remote_session::disconnect_monitor_after_stream(false, false, false));
   EXPECT_FALSE(remote_session::disconnect_monitor_after_stream(false, true, false));
   EXPECT_TRUE(remote_session::disconnect_monitor_after_stream(false, true, true));
+  // Frametop's desk-layout session ends a KDE Frametop monitor itself, after its grace.
+  EXPECT_FALSE(remote_session::disconnect_monitor_after_stream(false, true, true, true));
+  EXPECT_FALSE(remote_session::disconnect_monitor_after_stream(true, true, false, true));
   EXPECT_TRUE(remote_session::disconnect_monitor_after_stream(true, false, false));
   EXPECT_TRUE(remote_session::disconnect_monitor_after_stream(true, true, true));
 }

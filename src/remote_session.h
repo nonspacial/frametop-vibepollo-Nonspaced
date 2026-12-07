@@ -238,7 +238,9 @@ namespace remote_session {
   // while it streams (instead of scaling its desktop into the stream), when Vibepollo matches the
   // resolution to the client (dd_resolution_option automatic) as it does for main sessions.
   [[nodiscard]] bool display_stream_sets_resolution(role_e role, bool resolution_option_automatic);
-  [[nodiscard]] bool disconnect_monitor_after_stream(bool disconnect_on_stream_end, bool disconnect_on_client_disconnect, bool client_disconnected);
+  /// `session_ends_it`: a Frametop desk-layout session holds this stream (frametop_monitors), and
+  /// removes its monitor itself once the session ends: the settings don't apply to it.
+  [[nodiscard]] bool disconnect_monitor_after_stream(bool disconnect_on_stream_end, bool disconnect_on_client_disconnect, bool client_disconnected, bool session_ends_it = false);
   [[nodiscard]] capture_plan_t capture_plan(role_e role, std::optional<std::string> output = std::nullopt);
 
   class normal_app_transition_gate_t {

@@ -97,6 +97,9 @@ namespace nvhttp {
   // After a host-owned display (Frametop windows' own) is released: the virtual display cleanup
   // and display revert that streams ending while it was held deferred.
   void cleanup_after_owned_display_release();
+  // What a Frametop desk-layout session's end does on this host (frametop_monitors::service::
+  // set_host): called at startup before the HTTP servers and the monitors' own start.
+  void register_frametop_host();
   // Conservative ownership observation for automatic display recovery. Call
   // under stream_lifecycle_mutex() so a fresh remote-role launch cannot enter
   // between this check and a guarded display mutation.

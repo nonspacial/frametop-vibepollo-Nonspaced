@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <utility>
 
@@ -84,9 +85,14 @@ namespace frametop_monitors {
   public:
     using schedule_fn = std::function<void(std::chrono::milliseconds, std::function<void()>)>;
     using log_fn = std::function<void(const std::string &)>;
-    /// Removes the virtual monitors Frametop's clients keep, unless a Frametop stream holds again
-    /// by then; true when none is left. Called without any lock of this.
-    using remove_fn = std::function<bool()>;
+    /// What the host does at a Frametop session's end. Called without any lock of this.
+    struct host_t {
+      /// Removes the virtual monitors Frametop's clients keep, under the stream lifecycle gate,
+      /// if `still_wanted()` there; true when none is left.
+      std::function<bool(const std::function<bool()> &still_wanted)> remove_virtual_monitors;
+      /// Waits a while for the display restores the host has queued to run; true once none is.
+      std::function<bool()> display_restores_done;
+    };
 
     /// After the last stream ends, the plan holds this long, so a reconnect doesn't flash the
     /// monitors back on. Frametop lets go of the plan itself when its user does (an empty plan),
@@ -97,26 +103,35 @@ namespace frametop_monitors {
     static constexpr std::chrono::milliseconds recheck_after {std::chrono::seconds {3}};
 
     manager_t(platform_t &platform, store_t &store, schedule_fn schedule, std::chrono::milliseconds grace = default_grace,
-              log_fn log = {}, remove_fn remove = {});
+              log_fn log = {}, host_t host = {});
 
-    /// Reads the store: the plan, and puts back what a previous run left changed (the recorded
-    /// desk layout where it left the flag set). False while that couldn't be done yet (the
-    /// caller may try again).
+    /// Puts back what a previous run left changed (the recorded desk layout where it left the
+    /// flag set, after the host's own display recovery). False while that couldn't be done yet
+    /// (the caller may try again). Every call reads the store first if nothing has yet.
     bool start();
+
+    /// A launch's admission: held while it starts its stream, so a session's end (the virtual
+    /// monitors removed, the desk layout written) is one step it waits for, not half sees.
+    /// Taken before the stream lifecycle gate.
+    std::shared_lock<std::shared_mutex> admit();
 
     /// A Frametop stream (a display, or on KDE a virtual monitor): the plan applies while any
     /// hold lives, and for the grace after. The first one of a session is Frametop's connect (see
     /// above). It never removes a virtual monitor: one may be the monitor its launch resumes.
-    std::shared_ptr<void> hold();
+    /// nullptr, with *refused, when the connect couldn't make the desk layout safe (put back what
+    /// waits, or save the new record): nothing changed, and the launch should try again.
+    std::shared_ptr<void> hold(std::string *refused = nullptr);
 
-    /// Frametop let go cleanly ("Disconnect Monitor"): with no hold left, the session ends now.
+    /// Frametop said it's going ("Disconnect Monitor"): with no hold left the session ends now,
+    /// else when its last stream does, unless that one is lost.
     void let_go();
 
     /// How a stream ended, told by its teardown just before its hold goes. The last stream's
-    /// end decides: a clean one ends the session at once, a lost one (or none told, a launch
-    /// that never streamed) a grace later.
+    /// end decides: one ended on purpose ends the session at once; a lost or unexplained one
+    /// (or none told, a launch that never streamed) a grace later.
     enum class end_e {
-      clean,  ///< its client ended it (headset off, logout, shutdown), or the host did
+      clean,  ///< the host ended it ("Disconnect Monitor", the Web UI, a disconnect)
+      ambiguous,  ///< its transport went (ENet's own timeout looks the same as a client's goodbye)
       lost,  ///< its transport was lost (no answer to pings)
     };
     void stream_ends(end_e how);
@@ -174,9 +189,12 @@ namespace frametop_monitors {
     bool apply_once_locked();
     /// Puts back every monitor this changed; false if some couldn't be (kept for later).
     bool restore_all_locked();
-    /// Frametop's connect: a session starts; the desk layout goes back where its entries wait,
-    /// and the rest is recorded.
-    void connect_locked();
+    /// Reads the store, once: the plan, what a previous run changed, the desk layout and flag.
+    void load_locked();
+    /// Frametop's connect: the desk layout goes back where its entries wait, the rest is
+    /// recorded, and both are saved before anything else changes. "" when the session starts,
+    /// else why not (nothing changed).
+    std::string connect_locked();
     /// The monitors without an entry in desk_, as they are now (one the plan changed as it was
     /// before that): into desk_, which sets the flag, and to the store. False when they can't be
     /// read.
@@ -191,17 +209,18 @@ namespace frametop_monitors {
     /// Applies `targets` (putting `what` back); once done nothing the plan changed is left to
     /// put back. False, with last_error_, when the desktop refused.
     bool put_targets_locked(const std::vector<target_t> &targets, const inventory_t &now, const std::string &what);
-    /// The end of a Frametop session: the virtual monitors go (remove_, with `lock` let go
-    /// meanwhile), then the desk layout comes back (or, without one, what the plan changed).
-    /// False while some of it couldn't be done; true too when a stream came back meanwhile.
-    bool put_back_locked(std::unique_lock<std::mutex> &lock);
+    /// The end of a Frametop session, if `generation` is still current (no stream since):
+    /// launches wait while the virtual monitors go, the host's display restore runs, and the desk
+    /// layout is written (or, without one, what the plan changed). Tried again a grace later
+    /// while some of it couldn't be done; the record stays until all of it is.
+    void put_back(std::uint64_t generation);
 
     platform_t &platform_;
     store_t &store_;
     schedule_fn schedule_;
     std::chrono::milliseconds grace_;
     log_fn log_;
-    remove_fn remove_;
+    host_t host_;
 
     mutable std::mutex mutex_;
     plan_t plan_;
@@ -228,6 +247,8 @@ namespace frametop_monitors {
     };
     session_e session_ = session_e::none;
     std::optional<end_e> last_end_;  // how the last stream ended (none: not told)
+    bool exit_requested_ = false;  // Frametop said it's going ("Disconnect Monitor") this session
+    std::shared_mutex admission_;  // launches share it; a session's end holds it alone
     bool remove_pending_ = false;  // Frametop's virtual monitors may still be there
   };
 }  // namespace frametop_monitors

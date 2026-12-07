@@ -756,7 +756,9 @@ namespace {
     bool remove_ok = true;
     std::function<void()> while_removing;  // runs inside a removal (a launch arriving meanwhile)
     std::vector<std::string> virtual_monitors;  // Frametop's, as the coordinator keeps them
-    std::function<bool()> a_stream_holds;  // the lifecycle-gate check: a stream holds again
+    bool restore_queued = false;  // the host's own display restore, queued by a removal
+    std::function<void()> host_restore;  // what that restore does to the monitors when it runs
+    bool restores_finish = true;  // whether waiting for it ends before the wait gives up
 
     void SetUp() override {
       FrametopMonitors::SetUp();
@@ -764,13 +766,27 @@ namespace {
     }
 
     manager_t make() {
-      return manager_t(platform, store, timers.fn(), manager_t::default_grace, {}, [this] {
+      manager_t::host_t host;
+      host.remove_virtual_monitors = [this](const std::function<bool()> &still_wanted) {
         ++removals;
-        if (auto run = std::exchange(while_removing, nullptr)) run();
-        // As nvhttp's remover: only while no stream holds, checked under the lifecycle gate.
-        if (remove_ok && (!a_stream_holds || !a_stream_holds())) virtual_monitors.clear();
-        return remove_ok;
-      });
+        if (auto run = std::exchange(while_removing, nullptr)) run();  // before the lifecycle gate
+        if (!still_wanted()) return true;  // as nvhttp: a stream came back, nothing removed
+        if (!remove_ok) return false;
+        virtual_monitors.clear();
+        restore_queued = true;  // the idle cleanup queues the host's display restore
+        return true;
+      };
+      host.display_restores_done = [this] {
+        if (!restores_finish) return false;
+        run_queued_restore();
+        return true;
+      };
+      return manager_t(platform, store, timers.fn(), manager_t::default_grace, {}, host);
+    }
+
+    // The host's display restore worker, whenever it gets to run.
+    void run_queued_restore() {
+      if (std::exchange(restore_queued, false) && host_restore) host_restore();
     }
 
     // Where VR put the monitors: the layout a restore must never read back.
@@ -870,6 +886,9 @@ TEST_F(FrametopDeskLayout, ACleanDisconnectRestoresAtOnceAndReleasesTheVirtualMo
   EXPECT_EQ(removals, 0);
   other.reset();
   manager.let_go();  // the last one's
+  ASSERT_FALSE(timers.pending.empty());
+  EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0}) << "no grace";
+  timers.run_all();
   EXPECT_TRUE(desk_is_back()) << "no grace";
   ASSERT_EQ(removals, 1);
   EXPECT_FALSE(flag_on_disk());
@@ -995,18 +1014,17 @@ TEST_F(FrametopDeskLayout, ARemovalThatFailsIsTriedAgain) {
   remove_ok = false;
   timers.run_all();
   EXPECT_TRUE(desk_is_back()) << "the desk layout doesn't wait for it";
+  EXPECT_TRUE(flag_on_disk()) << "kept until the virtual monitors are gone too";
   ASSERT_EQ(timers.pending.size(), 1u);
   remove_ok = true;
   timers.run_all();
   EXPECT_EQ(removals, 2);
   EXPECT_TRUE(timers.pending.empty());
+  EXPECT_FALSE(flag_on_disk());
 }
 
 TEST_F(FrametopDeskLayout, AResumeRacingTheGraceEndOwnsItsMonitor) {
   auto manager = make();
-  a_stream_holds = [&] {
-    return manager.holders() > 0;
-  };
   auto lease = manager.hold();
   vr_layout();
   lease.reset();
@@ -1064,16 +1082,40 @@ TEST_F(FrametopDeskLayout, UnreadableMonitorsAtConnectRecordNothingThisSession) 
   EXPECT_TRUE(flag_on_disk());
 }
 
-TEST_F(FrametopDeskLayout, AFullDiskKeepsTheRecordInMemory) {
+TEST_F(FrametopDeskLayout, AConnectThatCantSaveItsRecordIsRefused) {
   store.full = true;
   auto manager = make();
-  auto lease = manager.hold();
-  EXPECT_FALSE(store.state) << "nothing reached the disk";
-  EXPECT_TRUE(manager.state()["vr_layout"].get<bool>());
+  ASSERT_EQ(manager.set_plan(off("B")), "");
+  std::string why;
+  auto lease = manager.hold(&why);
+  EXPECT_FALSE(lease) << "no recovery record on disk: no layout change";
+  EXPECT_FALSE(why.empty());
+  EXPECT_TRUE(platform.get("B").on) << "the plan didn't apply";
+  EXPECT_EQ(manager.holders(), 0);
+  store.full = false;
+  why.clear();
+  lease = manager.hold(&why);
+  ASSERT_TRUE(lease) << why;
+  EXPECT_TRUE(flag_on_disk());
+  EXPECT_FALSE(platform.get("B").on);
+}
+
+TEST_F(FrametopDeskLayout, AConnectWhoseWaitingRestoreFailsIsRefused) {
+  {
+    auto manager = make();
+    new std::shared_ptr<void>(manager.hold());  // a crash with the VR layout in force
+  }
   vr_layout();
-  lease.reset();
-  timers.run_all();
-  EXPECT_TRUE(desk_is_back()) << "from memory";
+  platform.refuse = "busy";
+  auto manager = make();
+  std::string why;
+  auto lease = manager.hold(&why);
+  EXPECT_FALSE(lease) << "the desk layout from before isn't back: nothing goes on top of it";
+  EXPECT_FALSE(why.empty());
+  platform.refuse.clear();
+  lease = manager.hold(&why);
+  ASSERT_TRUE(lease);
+  EXPECT_TRUE(desk_is_back());
 }
 
 TEST_F(FrametopDeskLayout, AFlagWithoutARecordPutsNothingHalfBack) {
@@ -1247,4 +1289,136 @@ TEST_F(FrametopDeskLayout, LetGoWhileAnotherFrametopStreamHoldsWaitsForItsEnd) {
   display.reset();
   ASSERT_EQ(timers.pending.size(), 1u);
   EXPECT_EQ(timers.pending[0].first, manager_t::default_grace);
+}
+
+TEST_F(FrametopDeskLayout, TheHostsQueuedRestoreRunsBeforeTheDeskWrite) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  host_restore = [&] {
+    platform.get("B").place = {{"x", 4000}, {"y", 0}};  // its own saved topology
+  };
+  lease.reset();
+  timers.run_all();
+  run_queued_restore();  // the worker, if it hadn't run yet
+  EXPECT_TRUE(desk_is_back()) << "the desk layout is the last write";
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, ARestoreStillQueuedKeepsTheRecordForLater) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  restores_finish = false;
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(flag_on_disk());
+  ASSERT_EQ(timers.pending.size(), 1u) << "tried again";
+  restores_finish = true;
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AnExpiredGraceRemovesNothingAfterANewerStream) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();  // the grace (1)
+  virtual_monitors = {"frametop-1"};
+  while_removing = [&] {
+    auto again = manager.hold();  // a stream came and went while (1) waited for the gate
+    again.reset();  // its own grace (2)
+  };
+  timers.run_all();  // (1)
+  EXPECT_EQ(virtual_monitors, (std::vector<std::string> {"frametop-1"})) << "(1) is stale";
+  EXPECT_FALSE(desk_is_back());
+  ASSERT_EQ(timers.pending.size(), 1u);
+  timers.run_all();  // (2)
+  EXPECT_TRUE(virtual_monitors.empty());
+  EXPECT_TRUE(desk_is_back());
+}
+
+TEST_F(FrametopDeskLayout, AStreamOrPlanBeforeStartReadsTheStoreFirst) {
+  {
+    auto manager = make();
+    new std::shared_ptr<void>(manager.hold());  // a crash with the VR layout in force
+  }
+  vr_layout();
+  {
+    auto manager = make();  // no start() yet: the monitor plan route got in first
+    ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");
+    EXPECT_TRUE(flag_on_disk()) << "the record isn't written over";
+    EXPECT_EQ((*store.state)["desk_layout"].size(), 2u);
+  }
+  auto manager = make();  // nor here: a stream got in first
+  auto lease = manager.hold();
+  EXPECT_TRUE(desk_is_back()) << "put back first, not recorded";
+  EXPECT_EQ((*store.state)["desk_layout"][1]["place"], (json {{"x", 2560}, {"y", 0}}));
+}
+
+TEST_F(FrametopDeskLayout, AMalformedRecordIsNotPutBack) {
+  const auto a = to_json(monitor("A", true, true));
+  for (const auto &desk : {json::array({a, json {{"id", "B"}}}), json::array({json {{"id", "A"}, {"on", "yes"}}}),
+                           json::array({a, json {{"id", "B"}, {"on", true}, {"place", {{"x", "far"}}}}})}) {
+    store.state = json {{"version", 1}, {"vr_layout", true}, {"desk_layout", desk}};
+    platform.applied.clear();
+    auto manager = make();
+    EXPECT_NO_THROW(EXPECT_TRUE(manager.start())) << desk.dump();
+    EXPECT_TRUE(platform.applied.empty()) << desk.dump();
+    EXPECT_TRUE(platform.get("B").on);
+    auto lease = manager.hold();
+    EXPECT_FALSE(flag_on_disk()) << "the unknown-layout path: nothing recorded this session";
+  }
+}
+
+TEST_F(FrametopDeskLayout, AMonitorKeptOnForTheDesktopKeepsItsOffEntry) {
+  platform.get("B").on = false;  // B is off at the desk
+  platform.get("B").mode.reset();
+  auto manager = make();
+  auto lease = manager.hold();
+  platform.get("B").on = true;  // VR turned it on
+  platform.get("B").mode = hi;
+  const auto a = platform.get("A");
+  platform.now.monitors.erase(platform.now.monitors.begin());  // A unplugged
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(platform.get("B").on) << "the desktop needs one display";
+  EXPECT_TRUE(flag_on_disk());
+  EXPECT_EQ((*store.state)["desk_layout"].size(), 2u) << "B's off state waits as well as A";
+  platform.now.monitors.insert(platform.now.monitors.begin(), a);  // A back
+  lease = manager.hold();
+  EXPECT_TRUE(platform.get("A").on);
+  EXPECT_FALSE(platform.get("B").on) << "B goes back off";
+}
+
+TEST_F(FrametopDeskLayout, AnAmbiguousEndWaitsTheGraceUnlessFrametopAskedToGo) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  manager.stream_ends(manager_t::end_e::ambiguous);  // ENet's own timeout looks like a disconnect
+  lease.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, manager_t::default_grace);
+  timers.pending.clear();
+
+  lease = manager.hold();
+  auto other = manager.hold();
+  manager.let_go();  // a "Disconnect Monitor": Frametop is going
+  manager.stream_ends(manager_t::end_e::ambiguous);
+  lease.reset();
+  manager.stream_ends(manager_t::end_e::ambiguous);
+  other.reset();
+  ASSERT_FALSE(timers.pending.empty());
+  EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0});
+}
+
+TEST_F(FrametopDeskLayout, AShutdownWhoseWriteIsFencedKeepsTheRecord) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  platform.refuse = "the host is shutting down and keeps its displays";
+  manager.shut_down();
+  EXPECT_TRUE(flag_on_disk()) << "the next process puts it back";
 }

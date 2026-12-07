@@ -49,6 +49,12 @@ namespace platf::linux_private_display {
       cv_.wait(lock, [&] { return !pending_ && !executing_; });
     }
 
+    // As drain(), for at most `timeout`; true once nothing is queued or running.
+    bool drain_for(std::chrono::milliseconds timeout) {
+      std::unique_lock lock {mutex_};
+      return cv_.wait_for(lock, timeout, [&] { return !pending_ && !executing_; });
+    }
+
     // Called by the owning host shutdown thread, after closing mutation admission.
     // In-flight helper transactions drain to their deadline before the owner dies.
     void stop() {

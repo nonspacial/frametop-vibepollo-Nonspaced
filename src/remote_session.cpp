@@ -457,8 +457,11 @@ namespace remote_session {
   bool disconnect_monitor_after_stream(
     const bool disconnect_on_stream_end,
     const bool disconnect_on_client_disconnect,
-    const bool client_disconnected
+    const bool client_disconnected,
+    const bool session_ends_it
   ) {
+    // Frametop's desk-layout session (frametop_monitors) removes it after its grace.
+    if (session_ends_it) return false;
     return disconnect_on_stream_end || (disconnect_on_client_disconnect && client_disconnected);
   }
 

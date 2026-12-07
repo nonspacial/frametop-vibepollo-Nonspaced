@@ -16,14 +16,39 @@ namespace frametop_monitors {
       return find_monitor(monitors, id);
     }
 
-    // The desk layout in the store: every monitor, or nullopt when one of them isn't readable
-    // (a record with a hole in it would put back half a desk).
+    bool optional_integer(const json &place, const char *key) {
+      return !place.contains(key) || place[key].is_number_integer();
+    }
+
+    // One monitor of the desk layout in the store, whole: what writing it back needs (on or
+    // off, and on: its mode, scale and integer position), or nullopt.
+    std::optional<monitor_t> desk_entry_from_json(const json &value) {
+      if (!value.is_object() || !value.contains("id") || !value["id"].is_string() || !value.contains("on") ||
+          !value["on"].is_boolean()) {
+        return std::nullopt;
+      }
+      if (value["on"].get<bool>()) {
+        const auto place = value.contains("place") ? value["place"] : json {};
+        if (!place.is_object() || !place.contains("x") || !place["x"].is_number_integer() || !place.contains("y") ||
+            !place["y"].is_number_integer() || (place.contains("scale") && !place["scale"].is_number()) ||
+            !optional_integer(place, "rotation") || !optional_integer(place, "priority") || !value.contains("mode") ||
+            !mode_from_json(value["mode"]) || !value.contains("scale") || !value["scale"].is_number()) {
+          return std::nullopt;
+        }
+      }
+      auto m = monitor_from_json(value);
+      if (!m || (m->on && (!m->mode || !m->scale))) return std::nullopt;
+      return m;
+    }
+
+    // The desk layout in the store: every entry whole, or nullopt (a record with a hole in it
+    // would put back half a desk, or turn off a monitor it doesn't know).
     std::optional<std::vector<monitor_t>> desk_from_json(const json &value) {
       if (!value.is_array() || value.empty()) return std::nullopt;
       std::vector<monitor_t> desk;
       for (const auto &m : value) {
-        auto parsed = monitor_from_json(m);
-        if (!parsed) return std::nullopt;
+        auto parsed = desk_entry_from_json(m);
+        if (!parsed || find_monitor(desk, parsed->id)) return std::nullopt;
         desk.push_back(std::move(*parsed));
       }
       return desk;
@@ -44,13 +69,13 @@ namespace frametop_monitors {
   }
 
   manager_t::manager_t(platform_t &platform, store_t &store, schedule_fn schedule, std::chrono::milliseconds grace,
-                       log_fn log, remove_fn remove):
+                       log_fn log, host_t host):
       platform_ {platform},
       store_ {store},
       schedule_ {std::move(schedule)},
       grace_ {grace},
       log_ {std::move(log)},
-      remove_ {std::move(remove)} {}
+      host_ {std::move(host)} {}
 
   void manager_t::log(const std::string &line) const {
     if (log_) log_(line);
@@ -91,17 +116,17 @@ namespace frametop_monitors {
     pending_.clear();
   }
 
-  bool manager_t::start() {
-    std::lock_guard lock {mutex_};
-    if (!loaded_) {
-      loaded_ = true;
-      const auto loaded = store_.load();
-      if (loaded.unreadable && platform_.keeps_desk_layout()) {
-        // It may have held the flag: the monitors may be in a VR layout now.
-        log("the saved state couldn't be read: the next connect records no desk layout");
-        desk_unknown_ = true;
-      }
-      if (const auto &state = loaded.state; state && state->is_object()) {
+  void manager_t::load_locked() {
+    if (loaded_) return;
+    loaded_ = true;
+    const auto loaded = store_.load();
+    if (loaded.unreadable && platform_.keeps_desk_layout()) {
+      // It may have held the flag: the monitors may be in a VR layout now.
+      log("the saved state couldn't be read: the next connect records no desk layout");
+      desk_unknown_ = true;
+    }
+    if (const auto &state = loaded.state; state && state->is_object()) {
+      try {
         desk_unknown_ = desk_unknown_ || (state->value("desk_unknown", false) == true && platform_.keeps_desk_layout());
         if (state->contains("plan")) {
           if (auto plan = plan_from_json((*state)["plan"], nullptr)) plan_ = std::move(*plan);
@@ -118,26 +143,40 @@ namespace frametop_monitors {
         if (state->contains("pending") && (*state)["pending"].is_object()) {
           if (auto pending = plan_from_json((*state)["pending"], nullptr)) pending_ = std::move(*pending);
         }
-        if (state->value("vr_layout", false) == true) {
-          desk_ = desk_from_json(state->value("desk_layout", json {}));
-          if (!desk_) {
-            // As an unreadable store: the monitors may be in the VR layout, so the next session
-            // records nothing; only what the plan changed goes back.
-            log("the VR layout was in force but its desk layout isn't readable: the next connect records no desk layout");
-            desk_unknown_ = platform_.keeps_desk_layout();
-          } else if (!platform_.keeps_desk_layout()) {
-            log("a desk layout recorded on another desktop isn't put back here");
-            desk_.reset();
-          }
+      } catch (const std::exception &e) {
+        log(std::string {"part of the saved state isn't readable: "} + e.what());
+      }
+      if (state->contains("vr_layout") && (*state)["vr_layout"] == true) {
+        desk_ = desk_from_json(state->contains("desk_layout") ? (*state)["desk_layout"] : json {});
+        if (!desk_) {
+          // As an unreadable store: the monitors may be in the VR layout, so the next session
+          // records nothing; only what the plan changed goes back.
+          log("the VR layout was in force but its desk layout isn't readable: the next connect records no desk layout");
+          desk_unknown_ = platform_.keeps_desk_layout();
+        } else if (!platform_.keeps_desk_layout()) {
+          log("a desk layout recorded on another desktop isn't put back here");
+          desk_.reset();
         }
       }
-      // On disk too: a restart before the next session still records nothing, and the flag
-      // without its record is gone.
-      if (desk_unknown_) save_locked();
     }
+    // On disk too: a restart before the next session still records nothing, and the flag
+    // without its record is gone.
+    if (desk_unknown_) save_locked();
+  }
+
+  bool manager_t::start() {
+    // The host's own display recovery after a restart runs first: the desk layout goes on top.
+    const bool settled = !platform_.keeps_desk_layout() || !host_.display_restores_done || host_.display_restores_done();
+    std::unique_lock admission {admission_};
+    std::lock_guard lock {mutex_};
+    load_locked();
     // A stream that came since owns what is changed now: its release (and grace) puts it back.
     if (held_) return true;
     if (desk_) {
+      if (!settled) {
+        log("the host's display recovery hasn't finished: the desk layout goes back later");
+        return false;
+      }
       log("putting back the desk layout a previous run recorded");
       return write_desk_locked(desk_write_e::end);
     }
@@ -149,25 +188,34 @@ namespace frametop_monitors {
     return restore_all_locked();
   }
 
-  std::shared_ptr<void> manager_t::hold() {
+  std::shared_lock<std::shared_mutex> manager_t::admit() {
+    return std::shared_lock {admission_};
+  }
+
+  std::shared_ptr<void> manager_t::hold(std::string *refused) {
     {
-      std::unique_lock lock {mutex_};
+      std::lock_guard lock {mutex_};
+      load_locked();
+      if (platform_.keeps_desk_layout()) {
+        if (session_ == session_e::none) {
+          if (auto why = connect_locked(); !why.empty()) {
+            // Nothing changed: no plan, no stream, until the desk layout is safe.
+            log("a Frametop stream is refused for now: " + why);
+            if (refused) *refused = std::move(why);
+            return nullptr;
+          }
+        } else if (session_ == session_e::putting_back) {
+          // Only a caller that skipped admit() gets here: the session carries on as it is.
+          log("a Frametop stream came back as its session was put back: the session carries on");
+          session_ = session_e::live;
+        }
+        remove_pending_ = true;
+      }
       ++holders_;
       held_ = true;
       ++generation_;  // a pending grace no longer ends it
       last_end_.reset();
-      if (platform_.keeps_desk_layout()) {
-        if (session_ == session_e::putting_back) {
-          // The grace ran out as this stream came back (a launch waits at the stream lifecycle
-          // gate while the put-back removes the virtual monitors): the session carries on, with
-          // the VR layout, and the put-back stops where it is.
-          log("a Frametop stream came back as its session was put back: the session carries on");
-          session_ = session_e::live;
-        } else if (session_ == session_e::none) {
-          connect_locked();
-        }
-        remove_pending_ = true;
-      }
+      exit_requested_ = false;
       if (!plan_.empty() || others_off_ || !set_.empty()) apply_locked();
     }
     return std::shared_ptr<void>(this, [](manager_t *self) {
@@ -175,30 +223,40 @@ namespace frametop_monitors {
     });
   }
 
-  void manager_t::connect_locked() {
-    session_ = session_e::live;
+  std::string manager_t::connect_locked() {
     if (desk_unknown_) {
       log("Frametop connected after its saved state couldn't be read: the monitors may be in a VR layout, so the "
           "desk layout isn't recorded this session");
-      return;
+      session_ = session_e::live;
+      return {};
     }
+    const auto before = desk_;
     if (desk_) {
       // The VR layout is still in force for these (a crash, a restore that didn't take, or a
       // monitor that wasn't there): never recorded, they go back first. No virtual monitor goes
       // here: one may be the monitor this launch resumes; the session's end removes them.
       log("Frametop connected with the VR layout still in force: the desk layout goes back first");
-      (void) write_desk_locked(desk_write_e::keep_record);
+      if (!write_desk_locked(desk_write_e::keep_record)) return "the desk layout from before couldn't be put back yet";
     }
     // The rest, the ones without an entry waiting, are the desk layout now. Only now: a stream
-    // later in the session would find the VR layout.
+    // later in the session would find the VR layout. If they can't be read, nothing is.
     (void) record_desk_locked();
+    if (desk_ && !save_locked()) {
+      desk_ = before;  // what's on disk, if anything
+      return "the desk layout couldn't be saved";
+    }
+    session_ = session_e::live;
+    return {};
   }
 
   void manager_t::shut_down() {
+    std::unique_lock admission {admission_};
     std::lock_guard lock {mutex_};
+    load_locked();
     ++generation_;  // no grace or recheck after this
     session_ = session_e::none;
     // The virtual monitors are the coordinator's to end at shutdown; the desk layout is this's.
+    // A write the shutdown fences fails, and the record stays for the next process.
     if (desk_) {
       (void) write_desk_locked(desk_write_e::end);
     } else {
@@ -212,11 +270,12 @@ namespace frametop_monitors {
   }
 
   void manager_t::let_go() {
-    std::unique_lock lock {mutex_};
-    if (holders_ > 0 || session_ != session_e::live) return;
-    ++generation_;  // the grace no longer ends it
+    std::lock_guard lock {mutex_};
+    if (session_ != session_e::live) return;
+    exit_requested_ = true;  // Frametop said it's going: its last stream's end needs no grace
+    if (holders_ > 0 || !schedule_) return;
     log("Frametop disconnected: the desk layout comes back now");
-    if (!put_back_locked(lock) && schedule_) restore_later_locked(++generation_, grace_);
+    restore_later_locked(++generation_, std::chrono::milliseconds {0});
   }
 
   manager_t::display_use_e manager_t::display_use(const std::string &id) {
@@ -226,6 +285,7 @@ namespace frametop_monitors {
              });
     };
     std::lock_guard lock {mutex_};
+    load_locked();
     const auto now = platform_.inventory();
     if (!now) return display_use_e::hold_after;
     const auto m = std::find_if(now->monitors.begin(), now->monitors.end(), [&](const monitor_t &x) {
@@ -253,10 +313,11 @@ namespace frametop_monitors {
     if (!schedule_) return;
     if (holders_ == 0) {
       if (set_.empty() && session_ == session_e::none) return;
-      // A Frametop session whose last stream ended cleanly (headset off, logout, shutdown) is
-      // put back now; a lost one (or a launch that never streamed) after the grace. Never on
-      // this thread: a stream's teardown holds the stream lifecycle gate.
-      const bool at_once = session_ != session_e::none && last_end_ == end_e::clean;
+      // A Frametop session ends at once when its last stream was ended on purpose (by the host,
+      // or after Frametop said it's going); a lost or unexplained end (or a launch that never
+      // streamed) waits the grace for a resume.
+      const bool at_once = session_ != session_e::none &&
+                           (last_end_ == end_e::clean || (exit_requested_ && last_end_ != end_e::lost));
       log(std::string {"the last Frametop stream ended: "} + (desk_ ? "the desk layout comes" : "the monitors go") + " back " +
           (at_once ? std::string {"now"} : "in " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) + " s"));
       restore_later_locked(generation, at_once ? std::chrono::milliseconds {0} : grace_);
@@ -269,40 +330,55 @@ namespace frametop_monitors {
   }
 
   void manager_t::restore_later_locked(std::uint64_t generation, std::chrono::milliseconds after) {
-    // Tries again a grace apart until the monitors are back or a stream starts again.
+    // Never on the caller's thread: a stream's teardown holds the stream lifecycle gate.
     schedule_(after, [this, generation] {
-      std::unique_lock lock {mutex_};
-      if (generation != generation_ || holders_ > 0) return;
-      if (!put_back_locked(lock) && schedule_) restore_later_locked(++generation_, grace_);
+      put_back(generation);
     });
   }
 
-  bool manager_t::put_back_locked(std::unique_lock<std::mutex> &lock) {
-    // A retry finds the session over already (none): a stream during it is a connect.
-    if (session_ == session_e::live) session_ = session_e::putting_back;
-    // The virtual monitors first: removing one composes the layout from what the desktop had,
-    // and the desk layout written after it is the one that stays. Never under this lock, which
-    // a stream's teardown takes while it holds the stream lifecycle gate that this waits for.
-    bool removed = true;
-    if (remove_pending_ && remove_) {
-      const auto generation = generation_;
-      lock.unlock();
-      removed = remove_();
-      lock.lock();
-      if (generation != generation_ || holders_ > 0) return true;  // a stream came: it owns the session
-      if (removed) {
-        remove_pending_ = false;
-      } else {
-        log("a virtual monitor of Frametop's couldn't be removed yet");
-      }
+  void manager_t::put_back(std::uint64_t generation) {
+    // One step for launches: they wait (admit()) while the virtual monitors go, the host's
+    // display restore runs and the desk layout is written, so none finds half of it done.
+    std::unique_lock admission {admission_};
+    const auto current = [this, generation] {
+      return generation == generation_ && holders_ == 0;
+    };
+    bool remove = false;
+    {
+      std::lock_guard lock {mutex_};
+      if (!current()) return;  // a stream came since, or another put-back took over
+      if (session_ == session_e::live) session_ = session_e::putting_back;
+      remove = remove_pending_ && host_.remove_virtual_monitors;
     }
+    // The virtual monitors first, checked again under the stream lifecycle gate; removing one
+    // composes the layout and queues the host's own display restore. Without this lock: a
+    // stream's teardown takes it while it holds that gate.
+    const bool removed = !remove || host_.remove_virtual_monitors([this, &current] {
+      std::lock_guard lock {mutex_};
+      return current();
+    });
+    // That restore applies its own saved topology: the desk layout is written after it.
+    const bool settled = !platform_.keeps_desk_layout() || !host_.display_restores_done || host_.display_restores_done();
+    std::lock_guard lock {mutex_};
+    if (!current()) return;
+    if (remove && removed) remove_pending_ = false;
+    if (!removed) log("a virtual monitor of Frametop's couldn't be removed yet: the desk layout stays recorded");
     session_ = session_e::none;
-    const bool back = desk_ ? write_desk_locked(desk_write_e::end) : restore_all_locked();
+    bool back = false;
+    if (!settled) {
+      log("the host's display restore hasn't finished: the desk layout goes back later");
+    } else if (desk_) {
+      // The record goes only once the virtual monitors are gone too: removing one later would
+      // compose the layout again, with nothing left to write over it.
+      back = write_desk_locked(removed ? desk_write_e::end : desk_write_e::keep_record);
+    } else {
+      back = restore_all_locked();
+    }
     if (desk_unknown_) {
       desk_unknown_ = false;  // the session it kept from recording is over
       save_locked();
     }
-    return removed && back;
+    if (!(removed && settled && back) && schedule_) restore_later_locked(++generation_, grace_);
   }
 
   bool manager_t::record_desk_locked() {
@@ -323,7 +399,6 @@ namespace frametop_monitors {
     if (!desk_) desk_.emplace();
     desk_->insert(desk_->end(), recorded.begin(), recorded.end());
     log("recorded the desk layout (" + std::to_string(recorded.size()) + " monitors)");
-    if (!save_locked()) log("couldn't save the desk layout: it comes back from memory, but not after a crash");
     return true;
   }
 
@@ -334,16 +409,19 @@ namespace frametop_monitors {
       return false;
     }
     std::vector<target_t> targets;
-    std::vector<std::string> back;
+    std::vector<std::string> back;  // entries whose monitor is as recorded once this is done
     for (const auto &was : *desk_) {
       const auto *m = find(now->monitors, was.id);
       if (!m) {
         log(was.id + " isn't there now: its desk place waits for it, and the rest goes back");
         continue;
       }
-      back.push_back(was.id);
       if (!was.on) {
-        if (m->on) targets.push_back({was.id, false, std::nullopt, json::object()});
+        if (m->on) {
+          targets.push_back({was.id, false, std::nullopt, json::object()});
+        } else {
+          back.push_back(was.id);
+        }
         continue;
       }
       // Its whole place, as recorded: position, scale, rotation, primary.
@@ -358,7 +436,9 @@ namespace frametop_monitors {
     }
     std::string kept;
     keep_one_on(targets, *now, &kept);
-    if (!kept.empty()) log(kept + " stays on: the desktop needs one display");
+    // One kept on keeps its entry: it goes off when a monitor recorded on is back.
+    if (!kept.empty()) log(kept + " stays on: the desktop needs one display; it goes off when its desk allows");
+    for (const auto &t : targets) back.push_back(t.id);
     // Every monitor there is as it was in the desk layout: nothing the plan changed is left.
     if (!put_targets_locked(targets, *now, "the desk layout")) return false;
     if (how == desk_write_e::end) {
@@ -368,7 +448,7 @@ namespace frametop_monitors {
       if (desk_->empty()) desk_.reset();  // and with it the flag
     }
     if (!save_locked() && how == desk_write_e::end) log("couldn't save that the desk layout is back: a restart puts it back again");
-    log(how == desk_write_e::keep_record ? "the desk layout is back, until the VR layout follows" :
+    log(how == desk_write_e::keep_record ? "the desk layout is back, and stays recorded" :
         desk_ ? "the desk layout is back, but for the monitors that aren't there" : "the desk layout is back");
     return true;
   }
@@ -540,6 +620,7 @@ namespace frametop_monitors {
     auto plan = plan_from_json(body["monitors"], &error);
     if (!plan) return error;
     std::lock_guard lock {mutex_};
+    load_locked();
     const auto now = platform_.inventory();
     if (!now) return "couldn't read the monitors";
     const auto whole = resolve_sizes(others_off ? with_others_off(*plan, *now) : *plan, *now, saved_);
@@ -558,6 +639,7 @@ namespace frametop_monitors {
 
   json manager_t::state() {
     std::lock_guard lock {mutex_};
+    load_locked();
     const auto now = platform_.inventory();
     json monitors = json::array();
     if (now) {
