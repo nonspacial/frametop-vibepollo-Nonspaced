@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 
 namespace frametop_monitors::service {
@@ -20,17 +21,30 @@ namespace frametop_monitors::service {
 
     class file_store_t final: public store_t {
     public:
-      std::optional<nlohmann::json> load() override {
+      bool keeps_desk_layout = false;  // the platform's: only then may the file hold a desk layout
+
+      loaded_t load() override {
         nlohmann::json tree;
-        if (statefile::load_json(path(), tree) != statefile::json_load_result_e::loaded || !tree.is_object()) return std::nullopt;
-        return tree;
+        const auto result = statefile::load_json(path(), tree);
+        if (result == statefile::json_load_result_e::loaded && tree.is_object()) return {tree};
+        if (result == statefile::json_load_result_e::missing) return {};
+        std::error_code ec;
+        if (keeps_desk_layout) {
+          // The next save writes over it: keep a copy (a desk layout in it is put back by hand).
+          std::filesystem::copy_file(path(), path() + ".unreadable", std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        BOOST_LOG(warning) << "Frametop monitors: couldn't read " << path() << (keeps_desk_layout && !ec ? " (kept as .unreadable)" : "")
+                           << ": started without a saved plan" << (keeps_desk_layout ? " or desk layout" : "");
+        return {std::nullopt, true};
       }
 
-      void save(const nlohmann::json &state) override {
+      bool save(const nlohmann::json &state) override {
         try {
           statefile::write_json_atomic(path(), state);
+          return true;
         } catch (const std::exception &e) {
           BOOST_LOG(warning) << "Frametop monitors: couldn't save " << path() << ": " << e.what();
+          return false;
         }
       }
 
@@ -55,6 +69,15 @@ namespace frametop_monitors::service {
       BOOST_LOG(info) << "Frametop monitors: " << line;
     }
 
+    // What the host does at a session's end (nvhttp's, set before its listeners start).
+    std::mutex host_mutex;
+    manager_t::host_t host_hooks;
+
+    manager_t::host_t current_host() {
+      std::lock_guard lock {host_mutex};
+      return host_hooks;
+    }
+
     struct service_t {
       std::unique_ptr<platform_t> platform;
       file_store_t store;
@@ -66,7 +89,32 @@ namespace frametop_monitors::service {
       static service_t *const service = [] {
         auto *s = new service_t;
         s->platform = platf::make_frametop_monitors();
-        if (s->platform) s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log);
+        if (s->platform) {
+          s->store.keeps_desk_layout = s->platform->keeps_desk_layout();
+          // A session's end, on this host (nvhttp's hooks; none yet: nothing to do).
+          manager_t::host_t host;
+          host.release_virtual_monitors = [](const std::function<bool()> &still_wanted) {
+            const auto hooks = current_host();
+            return hooks.release_virtual_monitors ? hooks.release_virtual_monitors(still_wanted) : manager_t::release_t {};
+          };
+          host.cleanup_done = [](std::uint64_t ticket) {
+            const auto hooks = current_host();
+            return !hooks.cleanup_done || hooks.cleanup_done(ticket);
+          };
+          host.recovery_cleanup = [] {
+            const auto hooks = current_host();
+            return hooks.recovery_cleanup ? hooks.recovery_cleanup() : 0;
+          };
+          host.retired = [](const std::vector<std::string> &outputs) {
+            const auto hooks = current_host();
+            return !hooks.retired || hooks.retired(outputs);
+          };
+          host.retire_outputs = [](const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs) {
+            const auto hooks = current_host();
+            return !hooks.retire_outputs || hooks.retire_outputs(still_wanted, outputs);
+          };
+          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
+        }
         return s;
       }();
       return service;
@@ -75,15 +123,16 @@ namespace frametop_monitors::service {
 
   void start() {
     auto *manager = instance()->manager.get();
-    if (!manager || manager->start()) return;
-    // Started before anyone logged in (after a crash or a reboot, then no login yet): keep
+    if (!manager || !manager->load()) return;
+    // Off the listeners' startup: the first try can wait for the host's own recovery. Then,
+    // started before anyone logged in (after a crash or a reboot, then no login yet), keep
     // trying until it's done or a stream takes over, every 15 s for half an hour, then each
     // minute (KDE keeps what was applied, so only this brings a monitor back there).
     std::thread([manager] {
       const auto slow_after = std::chrono::steady_clock::now() + 30min;
-      do {
+      while (!manager->start()) {
         std::this_thread::sleep_for(std::chrono::steady_clock::now() < slow_after ? 15s : 60s);
-      } while (!manager->start());
+      }
     }).detach();
   }
 
@@ -91,9 +140,39 @@ namespace frametop_monitors::service {
     if (auto *manager = instance()->manager.get()) manager->shut_down();
   }
 
-  std::shared_ptr<void> hold() {
+  std::string launch_refusal() {
     auto *manager = instance()->manager.get();
-    return manager ? manager->hold() : nullptr;
+    return manager ? manager->launch_refusal() : std::string {};
+  }
+
+  bool session_owns_virtual_monitor(const std::string &client_name) {
+    auto *manager = instance()->manager.get();
+    return manager && is_frametop_client(client_name) && manager->session_owns_virtual_monitors();
+  }
+
+  std::shared_ptr<void> hold(std::string *refused) {
+    auto *manager = instance()->manager.get();
+    return manager ? manager->hold(refused) : nullptr;
+  }
+
+  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name, std::string *refused) {
+    auto *manager = instance()->manager.get();
+    if (!manager || !manager->keeps_desk_layout() || !is_frametop_client(client_name)) return nullptr;
+    return manager->hold(refused);
+  }
+
+  void set_host(manager_t::host_t host) {
+    std::lock_guard lock {host_mutex};
+    host_hooks = std::move(host);
+  }
+
+  void stream_ends(manager_t::end_e how) {
+    if (auto *manager = instance()->manager.get()) manager->stream_ends(how);
+  }
+
+  void disconnected_monitor(const std::string &client_name) {
+    auto *manager = instance()->manager.get();
+    if (manager && is_frametop_client(client_name)) manager->let_go();
   }
 
   manager_t::display_use_e display_use(const std::string &id) {

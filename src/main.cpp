@@ -1024,6 +1024,9 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+  // Frametop monitors: how a session's end removes virtual monitors and waits for the display
+  // restores this host queued, before anything can start or end one (or put one back).
+  nvhttp::register_frametop_host();
   std::thread configThread {confighttp::start};
 
   // Produce the capability cache before discovery can advertise the service

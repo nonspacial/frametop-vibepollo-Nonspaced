@@ -86,6 +86,10 @@ namespace stream {
     extern std::atomic_uint teardown_sessions;
     extern std::atomic_uint cleanup_reservations;
 
+    // Frametop: the host ends this session on purpose ("Disconnect Monitor", the Web UI, a
+    // client disconnect): its end is clean, not a transport that went (frametop_monitors).
+    void mark_ended_by_host(session_t &session);
+
     class cleanup_reservation_t {
     public:
       cleanup_reservation_t();

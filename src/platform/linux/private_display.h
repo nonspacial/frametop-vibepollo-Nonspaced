@@ -108,6 +108,21 @@ namespace platf::linux_private_display {
   /** Generation-fenced delayed restore with a lifecycle-specific diagnostic reason. */
   void schedule_revert(std::chrono::milliseconds delay, std::string reason);
   void cancel_scheduled_revert();
+  /// Frametop's desk layout is written after the display cleanup it asked for. The ticket the
+  /// newest restore was submitted with (0: none yet).
+  std::uint64_t last_cleanup_ticket();
+  /// The ticket the start-up recovery of saved topology was submitted with (0: none queued).
+  std::uint64_t recovery_ticket();
+  /// Waits up to `timeout` for the restore submitted as `ticket` to have run or been dropped
+  /// (or the one that replaced it). Call without the stream lifecycle gate (restores take it).
+  bool wait_cleanup(std::uint64_t ticket, std::chrono::milliseconds timeout);
+  /// Frametop: whether each output is retired: gone, disconnected, off, or reserved by a client
+  /// again (not Frametop's released one any more). False when KScreen can't be read.
+  bool outputs_retired(const std::vector<std::string> &names);
+  /// Frametop: disconnects each released managed output by name that no client reserves, once
+  /// another output can be captured (as remote_remove_owned_display does). True when all are
+  /// retired after. Call under the stream lifecycle gate.
+  bool retire_released_outputs(const std::vector<std::string> &names);
 
   /** Drain standalone restoration or cancel pending machine-host work before teardown. */
   void shutdown_restore_worker(bool drain);

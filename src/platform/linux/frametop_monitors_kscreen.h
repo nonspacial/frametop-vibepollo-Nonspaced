@@ -44,6 +44,8 @@ namespace platf::frametop_monitors_kscreen {
     std::string backend() const override;
     std::optional<inventory_t> inventory() override;
     std::string apply(const std::vector<target_t> &targets, const inventory_t &now) override;
+    /// KScreen's place is the whole of it (position, scale, rotation, priority).
+    bool keeps_desk_layout() const override;
 
   private:
     std::unique_ptr<link_t> link_;
