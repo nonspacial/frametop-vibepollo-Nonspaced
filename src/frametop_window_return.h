@@ -105,6 +105,25 @@ namespace frametop_monitors {
     window_t to;
   };
 
+  /// What moving windows did, by id: each moved; each the KWin script left (no longer where it was
+  /// read, a part of its state changed, a transient of its own not going back, its output gone);
+  /// and, when some couldn't be asked at all, why ("" when every one was).
+  struct windows_moved_t {
+    std::vector<std::string> moved;
+    std::vector<std::string> skipped;
+    std::string error;
+  };
+
+  /// What the record makes of the windows when the desk layout is back: the moves, and by id each
+  /// window already home, let go as its user's, whose monitor isn't back, or closed.
+  struct return_plan_t {
+    std::vector<window_move_t> moves;
+    std::vector<std::string> home;
+    std::vector<std::string> by_user;
+    std::vector<std::string> not_back;
+    std::vector<std::string> closed;
+  };
+
   /// The record of the windows a session's writes moved off their monitors (see above).
   class window_return_t {
   public:
@@ -124,6 +143,7 @@ namespace frametop_monitors {
         const bool moved = w && placed && !same_place(*w, *placed);
         const bool by_kwin = moved && outputs_on && evacuated(*placed, *w, *outputs_on);
         if (!w || (moved && !by_kwin)) {
+          (w ? by_user_ : closed_).push_back(it->first);
           it = tracked_.erase(it);
           continue;
         }
@@ -131,7 +151,9 @@ namespace frametop_monitors {
         ++it;
       }
       for (const auto &w : now) {
-        if (going_off.contains(w.output) && !tracked_.contains(w.id)) tracked_[w.id] = {w, std::nullopt};
+        if (!going_off.contains(w.output) || tracked_.contains(w.id)) continue;
+        tracked_[w.id] = {w, std::nullopt};
+        std::erase(by_user_, w.id);  // recorded again: its fate is the new record's
       }
     }
 
@@ -141,6 +163,7 @@ namespace frametop_monitors {
       for (auto it = tracked_.begin(); it != tracked_.end();) {
         const auto *w = now ? find(*now, it->first) : nullptr;
         if (now && !w) {
+          closed_.push_back(it->first);
           it = tracked_.erase(it);
           continue;
         }
@@ -154,23 +177,36 @@ namespace frametop_monitors {
     /// is from that place: KWin's script checks it again), or KWin moved it off that output as it
     /// went (evacuated() against `outputs_on`; nullopt: not known, so it can't be told and it
     /// stays). The record is cleared.
-    std::vector<window_move_t> returns(const std::vector<window_t> &now, const std::set<std::string> &on,
-                                       const std::optional<outputs_t> &outputs_on) {
-      std::vector<window_move_t> moves;
+    /// The plan says what became of every window the record had, those let go before too.
+    return_plan_t returns(const std::vector<window_t> &now, const std::set<std::string> &on,
+                          const std::optional<outputs_t> &outputs_on) {
+      return_plan_t plan;
       for (const auto &[id, t] : tracked_) {
         const auto *w = find(now, id);
-        if (!w || !on.contains(t.home.output) || same_place(*w, t.home)) continue;
-        auto from = *w;
-        if (t.placed && !same_place(*w, *t.placed)) {
-          const bool by_kwin = outputs_on && evacuated(*t.placed, *w, *outputs_on);
-          if (!by_kwin) continue;  // its user moved it
-        } else if (t.placed) {
-          from = *t.placed;
+        if (!w) {
+          plan.closed.push_back(id);
+        } else if (same_place(*w, t.home)) {
+          plan.home.push_back(id);
+        } else if (!on.contains(t.home.output)) {
+          plan.not_back.push_back(id);
+        } else if (t.placed && !same_place(*w, *t.placed) && !(outputs_on && evacuated(*t.placed, *w, *outputs_on))) {
+          plan.by_user.push_back(id);  // moved since KWin left it: its user's
+        } else {
+          plan.moves.push_back({t.placed && same_place(*w, *t.placed) ? *t.placed : *w, t.home});
         }
-        moves.push_back({from, t.home});
       }
-      tracked_.clear();
-      return moves;
+      plan.by_user.insert(plan.by_user.begin(), by_user_.begin(), by_user_.end());
+      plan.closed.insert(plan.closed.begin(), closed_.begin(), closed_.end());
+      for (auto *ids : {&plan.home, &plan.by_user, &plan.not_back, &plan.closed}) std::sort(ids->begin(), ids->end());
+      clear();
+      return plan;
+    }
+
+    /// The ids recorded now.
+    std::vector<std::string> ids() const {
+      std::vector<std::string> out;
+      for (const auto &[id, t] : tracked_) out.push_back(id);
+      return out;
     }
 
     /// The monitors the recorded windows go back to.
@@ -190,6 +226,8 @@ namespace frametop_monitors {
 
     void clear() {
       tracked_.clear();
+      by_user_.clear();
+      closed_.clear();
     }
 
   private:
@@ -206,5 +244,7 @@ namespace frametop_monitors {
     };
 
     std::map<std::string, tracked_t> tracked_;
+    std::vector<std::string> by_user_;  // let go before the return: moved by their user
+    std::vector<std::string> closed_;  // let go before the return: closed
   };
 }  // namespace frametop_monitors

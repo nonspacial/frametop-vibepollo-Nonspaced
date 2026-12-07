@@ -449,19 +449,25 @@ TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
     moves.push_back({{id, "HDMI-A-1", i, 0, 100, 100}, {id, "DP-2", 0, i, 100, 100}});
   }
   moves.push_back({{id1, "HDMI-A-1", 0, 0, 100, 100}, {id1, "DP;2", 0, 0, 100, 100}});  // never sent
-  const auto error = platform.move_windows(moves);
+  const auto done = platform.move_windows(moves);
   ASSERT_EQ(runner.asked.size(), 2u);
   EXPECT_EQ(runner.asked[0].size(), 33u);
   EXPECT_EQ(runner.asked[0][0], "move");
   EXPECT_EQ(runner.asked[1].size(), 9u);
-  EXPECT_EQ(error.substr(0, 8), "2 of 41 ");
+  EXPECT_EQ(done.moved.size(), 39u);
+  EXPECT_EQ(done.skipped, (std::vector<std::string> {id1, not_where_read})) << "never sent, then left by the script";
+  EXPECT_EQ(done.error, "");
   runner.answer = [](const std::vector<std::string> &arguments) {
     json moved = json::array();
     for (std::size_t i = 1; i < arguments.size(); ++i) moved.push_back(arguments[i].substr(0, 38));
     return json {{"windows", json::array()}, {"moved", moved}, {"skipped", json::array()}};
   };
-  EXPECT_EQ(platform.move_windows({moves[0]}), "");
-  EXPECT_NE(kscreen::platform_t(nullptr, never_virtual).move_windows({moves[0]}), "");
+  EXPECT_EQ(platform.move_windows({moves[0]}).moved.size(), 1u);
+  runner.answer = nullptr;  // no answer: neither moved nor left
+  const auto unanswered = platform.move_windows({moves[0]});
+  EXPECT_TRUE(unanswered.moved.empty() && unanswered.skipped.empty());
+  EXPECT_NE(unanswered.error, "");
+  EXPECT_NE(kscreen::platform_t(nullptr, never_virtual).move_windows({moves[0]}).error, "");
 }
 
 TEST(FrametopKWinWindows, AReadWithADeadlineGivesKScreensQueryThatDeadline) {

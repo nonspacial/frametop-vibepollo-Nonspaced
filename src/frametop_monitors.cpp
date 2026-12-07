@@ -1131,7 +1131,21 @@ namespace frametop_monitors {
 
   void manager_t::return_windows(window_return_t record, std::function<std::chrono::steady_clock::time_point()> clock,
                                  std::function<void(std::chrono::milliseconds)> pause) {
-    if (record.empty()) return;
+    // One line says what became of every window, whatever it was (nothing included).
+    const auto said = [this](const std::string &what) {
+      log("windows back with the desk layout: " + what);
+    };
+    const auto listed = [](const std::vector<std::string> &ids) {
+      std::string out = std::to_string(ids.size());
+      for (std::size_t i = 0; i < ids.size(); ++i) out += (i ? ", " : " (") + ids[i] + (i + 1 == ids.size() ? ")" : "");
+      return out;
+    };
+    if (record.empty()) {
+      const auto plan = record.returns({}, {}, std::nullopt);
+      if (plan.by_user.empty() && plan.closed.empty()) return said("none were moved off their monitors");
+      return said("put back 0; already home 0; left, moved by their user " + listed(plan.by_user) + "; left by KWin's check 0; "
+                  "left, their monitor isn't back 0; closed " + listed(plan.closed));
+    }
     // KScreen may not answer for a while after the write: the windows go once it has their
     // monitors on (one that isn't there keeps its windows where they are), or once settle_time
     // has passed on the clock, each query counted (one can take the broker's 5 s).
@@ -1165,16 +1179,27 @@ namespace frametop_monitors {
     }
     const auto windows = platform_.windows();
     if (!windows) {
-      log("couldn't read the windows: the ones KWin moved off their monitors stay where they are");
-      return;
+      const auto ids = record.ids();
+      const auto plan = record.returns({}, {}, std::nullopt);
+      return said("the windows couldn't be read: left where they are " + listed(ids) + "; left, moved by their user " +
+                  listed(plan.by_user) + "; closed " + listed(plan.closed));
     }
-    const auto moves = record.returns(*windows, on, now ? std::optional {outputs_on(*now)} : std::nullopt);
-    if (moves.empty()) return;
-    if (const auto error = platform_.move_windows(moves); !error.empty()) {
-      log("couldn't put the windows back on their monitors: " + error);
-    } else {
-      log("put " + std::to_string(moves.size()) + " windows back on their monitors");
+    const auto plan = record.returns(*windows, on, now ? std::optional {outputs_on(*now)} : std::nullopt);
+    windows_moved_t done;
+    if (!plan.moves.empty()) done = platform_.move_windows(plan.moves);
+    // A move neither moved nor left by the script wasn't asked (no answer).
+    std::vector<std::string> unasked;
+    for (const auto &m : plan.moves) {
+      const auto &id = m.from.id;
+      if (std::find(done.moved.begin(), done.moved.end(), id) == done.moved.end() &&
+          std::find(done.skipped.begin(), done.skipped.end(), id) == done.skipped.end()) {
+        unasked.push_back(id);
+      }
     }
+    for (auto *ids : {&done.moved, &done.skipped}) std::sort(ids->begin(), ids->end());
+    said("put back " + listed(done.moved) + "; already home " + listed(plan.home) + "; left, moved by their user " + listed(plan.by_user) +
+         "; left by KWin's check " + listed(done.skipped) + "; left, their monitor isn't back " + listed(plan.not_back) + "; closed " +
+         listed(plan.closed) + (unasked.empty() ? std::string {} : "; not asked " + listed(unasked) + ": " + done.error));
   }
 
   json manager_t::desk_restore_state() const {

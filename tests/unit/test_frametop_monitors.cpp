@@ -105,20 +105,25 @@ namespace {
     bool windows_readable = true;
     std::string evacuate_to;
     std::vector<std::vector<window_move_t>> moved;  // each move_windows call
+    std::set<std::string> script_skips;  // the script leaves these (their transients, say)
 
     std::optional<std::vector<window_t>> windows() override {
       if (!windows_readable) return std::nullopt;
       return wins;
     }
 
-    std::string move_windows(const std::vector<window_move_t> &moves) override {
+    windows_moved_t move_windows(const std::vector<window_move_t> &moves) override {
       moved.push_back(moves);
+      windows_moved_t answer;
       for (const auto &m : moves) {
+        bool done = false;
         for (auto &w : wins) {
-          if (same_place(w, m.from)) w = m.to;  // (as the script: only one still where it was read)
+          // (as the script: only one still where it was read, and not one it leaves)
+          if (!script_skips.contains(w.id) && same_place(w, m.from)) w = m.to, done = true;
         }
+        (done ? answer.moved : answer.skipped).push_back(m.from.id);
       }
-      return {};
+      return answer;
     }
 
     window_t &window(const std::string &id) {
@@ -966,6 +971,16 @@ namespace {
     int retires = 0;  // step 3's by-name retires
     bool retire_ok = true;
     std::map<std::string, std::string> client_outputs;  // a paired client's uuid -> the connector it keeps now
+    std::vector<std::string> logs;  // the manager's log lines
+
+    // The lines that say how a session's windows went back (one per return).
+    std::vector<std::string> returns_logged() const {
+      std::vector<std::string> out;
+      for (const auto &l : logs) {
+        if (l.starts_with("windows back with the desk layout:")) out.push_back(l);
+      }
+      return out;
+    }
 
     void SetUp() override {
       FrametopMonitors::SetUp();
@@ -1022,7 +1037,9 @@ namespace {
           return std::find(connected.begin(), connected.end(), o) != connected.end();
         });
       };
-      return manager_t(platform, store, timers.fn(), manager_t::default_grace, {}, host);
+      return manager_t(platform, store, timers.fn(), manager_t::default_grace, [this](const std::string &line) {
+        logs.push_back(line);
+      }, host);
     }
 
     // The host's cleanup worker running ticket `t` (and any older one): its restore, then the
@@ -3088,6 +3105,83 @@ TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {
   EXPECT_EQ(manager.launch_refusal(), "");
   auto next = manager.hold();
   EXPECT_TRUE(next) << "and is taken once they're back";
+}
+
+TEST_F(FrametopWindowReturn, EveryReturnSaysWhatItDidWithEachWindowOnce) {
+  // As the PC test of #25 met it: four windows on B. KWin moves them onto A with the VR write. w3 is
+  // moved during VR and w4 is resized there (each counts as its user's). The desk write's own
+  // restore (KWin's placement tracker) puts w1, w2 and w3 back; nothing is left for the script, and
+  // the return still says what it found.
+  platform.wins = {win("w1", "B", 202, 72, 1688, 1008), win("w2", "B", 960, 0, 960, 540), win("w3", "B", 1002, 521, 881, 545),
+                   win("w4", "B", 881, 405, 1024, 674)};
+  platform.wins[1].tiled = true;
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(manager.state()["windows_to_return"], 4);
+  platform.window("w3") = win("w3", "A", 200, 1100, 881, 545);
+  platform.window("w4") = win("w4", "A", 702, 464, 1842, 1025);
+  platform.side_effect = [&] {  // the desk write: KWin puts back what it remembers
+    platform.window("w1") = win("w1", "B", 202, 72, 1688, 1008);
+    platform.window("w2") = win("w2", "B", 960, 0, 960, 540);
+    platform.window("w2").tiled = true;
+    platform.window("w3") = win("w3", "B", 1002, 521, 881, 545);
+  };
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(platform.moved.empty() || platform.moved.back().empty());
+  const auto lines = returns_logged();
+  ASSERT_EQ(lines.size(), 1u) << "one line per return, though nothing was moved";
+  const auto &line = lines[0];
+  EXPECT_NE(line.find("put back 0"), std::string::npos) << line;
+  EXPECT_NE(line.find("already home 2 (w1, w2)"), std::string::npos) << line;
+  EXPECT_NE(line.find("left, moved by their user 2 (w3, w4)"), std::string::npos) << line;
+  EXPECT_NE(line.find("left by KWin's check 0"), std::string::npos) << line;
+}
+
+TEST_F(FrametopWindowReturn, AReturnSaysWhatItPutBackAndWhatTheScriptLeft) {
+  platform.wins.push_back(win("w3", "B", 10, 10, 300, 200));
+  platform.script_skips = {"w3"};  // a transient of its own isn't going back
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  end(lease);
+  const auto lines = returns_logged();
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(lines[0].find("put back 1 (w1)"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("left by KWin's check 1 (w3)"), std::string::npos) << lines[0];
+}
+
+TEST_F(FrametopWindowReturn, AReturnWithNothingRecordedOrUnreadableStillSaysSo) {
+  {
+    platform.wins = {win("w2", "A", 10, 10, 640, 480)};  // nothing on B
+    auto manager = make();
+    ASSERT_EQ(manager.set_plan(controlled()), "");
+    auto lease = manager.hold();
+    ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+    end(lease);
+    const auto lines = returns_logged();
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_NE(lines[0].find("none were moved off their monitors"), std::string::npos) << lines[0];
+  }
+  logs.clear();
+  platform.wins = {win("w1", "B", 100, 50)};
+  platform.get("B").on = true;
+  {
+    auto manager = make();
+    ASSERT_EQ(manager.set_plan(controlled()), "");
+    auto lease = manager.hold();
+    ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+    platform.side_effect = [this] {
+      platform.windows_readable = false;  // from the desk write on
+    };
+    end(lease);
+    const auto lines = returns_logged();
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_NE(lines[0].find("couldn't be read: left where they are 1 (w1)"), std::string::npos) << lines[0];
+  }
 }
 
 TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {

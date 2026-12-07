@@ -185,34 +185,35 @@ namespace platf::frametop_monitors_kscreen {
     return frametop_kwin_windows::windows_from_json(*answer);
   }
 
-  std::string platform_t::move_windows(const std::vector<frametop_monitors::window_move_t> &moves) {
-    if (!windows_) return "KWin's windows can't be reached here";
-    std::size_t not_moved = 0;
+  frametop_monitors::windows_moved_t platform_t::move_windows(const std::vector<frametop_monitors::window_move_t> &moves) {
+    frametop_monitors::windows_moved_t done;
+    if (!windows_) {
+      done.error = "KWin's windows can't be reached here";
+      return done;
+    }
     std::vector<std::string> arguments {"move"};
     const auto send = [&] {
       if (arguments.size() == 1) return;
-      const auto asked = arguments.size() - 1;
       const auto answer = windows_->run(arguments);
-      if (!answer || !frametop_kwin_windows::script_answer(*answer)) {
-        not_moved += asked;
-      } else {
-        not_moved += asked - std::min(asked, (*answer)["moved"].size());
-      }
       arguments.resize(1);
+      if (!answer || !frametop_kwin_windows::script_answer(*answer)) {
+        done.error = "KWin's script didn't answer";
+        return;
+      }
+      for (const auto &id : (*answer)["moved"]) done.moved.push_back(id.get<std::string>());
+      for (const auto &id : (*answer)["skipped"]) done.skipped.push_back(id.get<std::string>());
     };
     for (const auto &m : moves) {
       auto argument = frametop_kwin_windows::move_argument(m);
       if (argument.empty()) {
-        ++not_moved;  // not a move the script can be given
+        done.skipped.push_back(m.from.id);  // not a move the script can be given
         continue;
       }
       arguments.push_back(std::move(argument));
       if (arguments.size() - 1 == frametop_kwin_windows::max_moves) send();
     }
     send();
-    return not_moved ? std::to_string(not_moved) + " of " + std::to_string(moves.size()) +
-                         " weren't moved (not where they were read, or KWin didn't take it)" :
-                       std::string {};
+    return done;
   }
 
   std::string platform_t::backend() const {

@@ -62,9 +62,9 @@ namespace platf::frametop_monitors_kscreen {
     bool keeps_desk_layout() const override;
     /// KWin's windows, through the window runner (none without one).
     std::optional<std::vector<frametop_monitors::window_t>> windows() override;
-    /// At most frametop_kwin_windows::max_moves to a run. "" when every one was moved, else how many
-    /// weren't (not where they were read any more, or KWin didn't take it).
-    std::string move_windows(const std::vector<frametop_monitors::window_move_t> &moves) override;
+    /// At most frametop_kwin_windows::max_moves to a run: the script's answers, a move it can't be
+    /// given counted as left; a run without an answer neither moved nor left, with the error.
+    frametop_monitors::windows_moved_t move_windows(const std::vector<frametop_monitors::window_move_t> &moves) override;
 
   private:
     std::unique_ptr<link_t> link_;

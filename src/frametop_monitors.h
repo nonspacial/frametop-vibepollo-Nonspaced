@@ -101,10 +101,9 @@ namespace frametop_monitors {
     virtual std::optional<std::vector<window_t>> windows() {
       return std::nullopt;
     }
-    /// Moves each window to its `to`, if it's still at its `from` then. "" when every one was
-    /// moved, else what wasn't and why.
-    virtual std::string move_windows(const std::vector<window_move_t> &) {
-      return "this desktop's windows aren't moved here";
+    /// Moves each window to its `to`, if it's still at its `from` then: what it did with each.
+    virtual windows_moved_t move_windows(const std::vector<window_move_t> &) {
+      return {{}, {}, "this desktop's windows aren't moved here"};
     }
   };
 
