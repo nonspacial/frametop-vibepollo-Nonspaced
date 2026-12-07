@@ -907,6 +907,29 @@ namespace platf::linux_private_display {
       return saved;
     }
 
+    // The scale a composed topology gives an owned client output. A preserved
+    // scale uses the retained value while the output is new or disabled, and
+    // the output's current scale otherwise.
+    double owned_client_scale(
+      state_t &manager,
+      const std::string &identity,
+      const json *output,
+      const remote_display_topology::mode_t &mode
+    ) {
+      const auto saved_scale =
+        config::video.dd.virtual_display_scale_percent == 0 && output &&
+            (manager.newly_connected_reservations.contains(identity) || !enabled(*output)) ?
+          retained_scale(manager, identity) :
+          std::nullopt;
+      return virtual_display_scale::effective_factor(
+        config::video.dd.virtual_display_scale_percent,
+        static_cast<std::uint32_t>(std::max(1, mode.width)),
+        static_cast<std::uint32_t>(std::max(1, mode.height)),
+        output ? output->value("scale", 1.0) : 1.0,
+        saved_scale
+      );
+    }
+
     void remember_scale(state_t &manager, const std::string &identity, const json *output) {
       if (!output || !connected(*output) || !enabled(*output)) {
         return;
@@ -2019,6 +2042,28 @@ namespace platf::linux_private_display {
     }
   }
 
+  std::optional<double> remote_layout_scale(
+    const std::string &client_uuid,
+    const remote_display_topology::mode_t &mode
+  ) {
+    const auto configuration = query_configuration();
+    if (!configuration) {
+      return std::nullopt;
+    }
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    const auto identity = client_reservation_identity(client_uuid);
+    const auto reservation = manager.reservations.find(identity);
+    if (reservation == manager.reservations.end()) {
+      return std::nullopt;
+    }
+    const auto *output = find_output(*configuration, reservation->second);
+    if (!output || !connected(*output)) {
+      return std::nullopt;
+    }
+    return owned_client_scale(manager, identity, output, mode);
+  }
+
   bool remote_apply_composed_topology(
     const std::vector<remote_display_topology::node_t> &nodes
   ) {
@@ -2181,19 +2226,11 @@ namespace platf::linux_private_display {
       if (entry.owned_client) {
         activate_arguments.push_back(prefix + "mode." + entry.mode_id);
         activate_arguments.push_back(prefix + "vrrpolicy.always");
-        const auto *output = find_output(*configuration, entry.name);
-        const auto saved_scale =
-          config::video.dd.virtual_display_scale_percent == 0 && output &&
-              (manager.newly_connected_reservations.contains(entry.identity) || !enabled(*output)) ?
-            retained_scale(manager, entry.identity) :
-            std::nullopt;
-        entry.scale = virtual_display_scale::effective_factor(
-          config::video.dd.virtual_display_scale_percent,
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.width)),
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.height)),
-          output ? output->value("scale", 1.0) : 1.0,
-          saved_scale
-        );
+        // The coordinator composed this output's logical footprint at
+        // node.scale; applying any other scale would open a gap or overlap.
+        entry.scale = entry.node.scale ?
+                        *entry.node.scale :
+                        owned_client_scale(manager, entry.identity, find_output(*configuration, entry.name), entry.node.configured_mode);
         activate_arguments.push_back(prefix + "scale." + std::to_string(entry.scale));
         if (const auto *output = find_output(*configuration, entry.name); output_hdr_capable(output, entry.name)) {
           if (linux_hdr::requires_hdr_rearm(

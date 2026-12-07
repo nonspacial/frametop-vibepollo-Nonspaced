@@ -2,6 +2,7 @@
 #include "display_target_lease.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <unordered_set>
 
@@ -919,6 +920,14 @@ namespace remote_display_topology {
         .configured_mode = state_it->second.effective_mode,
         .last_requested_mode = state_it->second.effective_mode,
       };
+      if (callbacks_.resolve_layout_scale) {
+        const auto scale = callbacks_.resolve_layout_scale(uuid, node.configured_mode);
+        if (scale && std::isfinite(*scale) && *scale > 0.0) {
+          node.scale = scale;
+          node.layout_width = static_cast<int>(std::lround(node.configured_mode.width / *scale));
+          node.layout_height = static_cast<int>(std::lround(node.configured_mode.height / *scale));
+        }
+      }
       const auto append_right = [&](const std::string &warning) {
         node.x = rightmost;
         rightmost += layout_width(node);

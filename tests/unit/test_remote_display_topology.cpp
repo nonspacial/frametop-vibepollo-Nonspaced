@@ -235,6 +235,115 @@ TEST(RemoteDisplayTopology, RemoteMonitorUsesLogicalFootprintOfScaledPhysicalDes
   EXPECT_EQ(composed[1].x, 1920);
 }
 
+namespace {
+  // KWin places outputs in logical units: a 3840x2160 output at scale 1.7
+  // occupies 2259x1271 of the desktop.
+  const std::vector<remote_display_topology::node_t> &composed_with_scaled_clients(
+    remote_display_topology::coordinator_t &coordinator,
+    std::vector<remote_display_topology::node_t> &composed,
+    const nlohmann::json &placements = nlohmann::json::object()
+  ) {
+    remote_display_topology::node_t physical {
+      .id = "physical-one",
+      .label = "Scaled Host Display",
+      .physical = true,
+      .active = true,
+      .configured_mode = {3840, 2160, 60},
+    };
+    physical.layout_width = 3072;
+    physical.layout_height = 1728;
+    coordinator.set_physical_baseline({physical});
+    coordinator.set_layout(layout(placements));
+    coordinator.set_runtime_callbacks({
+      .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+      .resolve_layout_scale = [](const auto &, const auto &) { return std::optional<double> {1.7}; },
+      .apply_composed_topology = [&composed](const auto &nodes) {
+        composed = nodes;
+        return true;
+      },
+      .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+        return std::optional<std::string> {uuid};
+      },
+    });
+    EXPECT_TRUE(coordinator.activate_or_resume("one", "One", {3840, 2160, 90}, 1).ready);
+    EXPECT_TRUE(coordinator.activate_or_resume("two", "Two", {3840, 2160, 90}, 1).ready);
+    return composed;
+  }
+
+  const remote_display_topology::node_t &composed_node(const std::vector<remote_display_topology::node_t> &nodes, const std::string &id) {
+    const auto node = std::find_if(nodes.begin(), nodes.end(), [&](const auto &candidate) { return candidate.id == id; });
+    EXPECT_NE(node, nodes.end());
+    return *node;
+  }
+}  // namespace
+
+TEST(RemoteDisplayTopology, ScaledVirtualMonitorTakesItsLogicalFootprint) {
+  remote_display_topology::coordinator_t coordinator;
+  std::vector<remote_display_topology::node_t> composed;
+  const auto &nodes = composed_with_scaled_clients(coordinator, composed);
+  ASSERT_EQ(nodes.size(), 3);
+  const auto &one = composed_node(nodes, "one");
+  EXPECT_EQ(one.layout_width, 2259);
+  EXPECT_EQ(one.layout_height, 1271);
+  EXPECT_EQ(one.scale, 1.7);
+  EXPECT_EQ(one.configured_mode.width, 3840);
+  EXPECT_EQ(one.configured_mode.height, 2160);
+}
+
+TEST(RemoteDisplayTopology, AppendedScaledVirtualMonitorsTouch) {
+  remote_display_topology::coordinator_t coordinator;
+  std::vector<remote_display_topology::node_t> composed;
+  const auto &nodes = composed_with_scaled_clients(coordinator, composed);
+  const auto &one = composed_node(nodes, "one");
+  const auto &two = composed_node(nodes, "two");
+  EXPECT_EQ(one.x, 3072);
+  EXPECT_EQ(two.x, one.x + 2259);
+  EXPECT_EQ(two.y, one.y);
+}
+
+TEST(RemoteDisplayTopology, SavedPlacementsUseScaledVirtualFootprints) {
+  remote_display_topology::coordinator_t coordinator;
+  std::vector<remote_display_topology::node_t> composed;
+  const auto &nodes = composed_with_scaled_clients(coordinator, composed, {
+    {"one", {{"anchor_kind", "physical"}, {"anchor_id", "physical-one"}, {"edge", "above"}, {"alignment", "center"}, {"gap_px", 0}}},
+    {"two", {{"anchor_kind", "client"}, {"anchor_id", "one"}, {"edge", "below"}, {"alignment", "end"}, {"gap_px", 0}}},
+  });
+  const auto &one = composed_node(nodes, "one");
+  const auto &two = composed_node(nodes, "two");
+  EXPECT_EQ(one.y, -1271);
+  EXPECT_EQ(one.x, (3072 - 2259) / 2);
+  EXPECT_EQ(two.y, one.y + 1271);
+  EXPECT_EQ(two.x, one.x);
+}
+
+TEST(RemoteDisplayTopology, ScaleLeavesPhysicalNodesAndUnscaledPlatformsUnchanged) {
+  remote_display_topology::coordinator_t coordinator;
+  std::vector<remote_display_topology::node_t> composed;
+  const auto &nodes = composed_with_scaled_clients(coordinator, composed);
+  const auto &physical = composed_node(nodes, "physical-one");
+  EXPECT_EQ(physical.layout_width, 3072);
+  EXPECT_EQ(physical.layout_height, 1728);
+  EXPECT_FALSE(physical.scale);
+
+  // A platform without a layout scale (Windows) keeps composing in pixels.
+  remote_display_topology::coordinator_t pixels;
+  std::vector<remote_display_topology::node_t> pixel_nodes;
+  pixels.set_runtime_callbacks({
+    .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+    .apply_composed_topology = [&pixel_nodes](const auto &nodes) {
+      pixel_nodes = nodes;
+      return true;
+    },
+    .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+      return std::optional<std::string> {uuid};
+    },
+  });
+  ASSERT_TRUE(pixels.activate_or_resume("one", "One", {3840, 2160, 60}, 1).ready);
+  ASSERT_TRUE(pixels.activate_or_resume("two", "Two", {3840, 2160, 60}, 1).ready);
+  EXPECT_FALSE(composed_node(pixel_nodes, "one").scale);
+  EXPECT_EQ(composed_node(pixel_nodes, "two").x, composed_node(pixel_nodes, "one").x + 3840);
+}
+
 TEST(RemoteDisplayTopology, RemoteMonitorExtendsPreexistingStreamedVirtualDisplay) {
   remote_display_topology::coordinator_t coordinator;
   std::vector<remote_display_topology::node_t> composed;

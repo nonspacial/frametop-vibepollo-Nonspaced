@@ -48,6 +48,10 @@ namespace remote_display_topology {
     // 1920x1080). Keep mode reporting native while composing in desktop units.
     std::optional<int> layout_width;
     std::optional<int> layout_height;
+    // Desktop scale for a client output, chosen once while composing. The
+    // platform writer applies exactly this value, so the composed logical
+    // footprint and the scale on the desktop always agree.
+    std::optional<double> scale;
   };
 
   struct runtime_callbacks_t {
@@ -55,6 +59,10 @@ namespace remote_display_topology {
     // Resolve platform capability after the stable output has been reclaimed.
     // Implementations may safely downgrade requested state such as HDR.
     std::function<void(const std::string &client_uuid, mode_t &mode)> resolve_mode;
+    // Desktop scale the platform will give this client's output at this mode.
+    // Compositors that place outputs in logical units (KWin) report it so a
+    // client display is sized like a physical one; nullopt keeps pixel units.
+    std::function<std::optional<double>(const std::string &client_uuid, const mode_t &mode)> resolve_layout_scale;
     std::function<bool(const std::vector<node_t> &composed)> apply_composed_topology;
     // The output is accepted only after this exact client identity has both the
     // requested mode and a capture-enumerated DXGI name.  Passing the mode here

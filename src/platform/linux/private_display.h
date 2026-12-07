@@ -61,6 +61,12 @@ namespace platf::linux_private_display {
     remote_display_topology::mode_t &mode
   );
 
+  /** Desktop scale the topology writer will give a client's reserved output at this mode. */
+  std::optional<double> remote_layout_scale(
+    const std::string &client_uuid,
+    const remote_display_topology::mode_t &mode
+  );
+
   /** Atomically apply the coordinator's complete physical/client desktop graph. */
   bool remote_apply_composed_topology(
     const std::vector<remote_display_topology::node_t> &nodes
