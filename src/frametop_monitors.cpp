@@ -60,6 +60,17 @@ namespace frametop_monitors {
       }
       return desk;
     }
+
+    // The outputs on in `now`, the real monitors and the virtual ones.
+    std::set<std::string> outputs_on(const inventory_t &now) {
+      std::set<std::string> on;
+      for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
+        for (const auto &m : *list) {
+          if (m.on) on.insert(m.id);
+        }
+      }
+      return on;
+    }
   }  // namespace
 
   bool is_frametop_owner(std::string_view uuid, const std::vector<std::pair<std::string, std::string>> &paired) {
@@ -1047,19 +1058,6 @@ namespace frametop_monitors {
     return out;
   }
 
-  namespace {
-    // The outputs on in `now`, the real monitors and the virtual ones.
-    std::set<std::string> outputs_on(const inventory_t &now) {
-      std::set<std::string> on;
-      for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
-        for (const auto &m : *list) {
-          if (m.on) on.insert(m.id);
-        }
-      }
-      return on;
-    }
-  }  // namespace
-
   void manager_t::windows_before_locked(const std::vector<target_t> &targets, const inventory_t &now) {
     if (!vr_in_force_locked()) return;
     std::set<std::string> going_off;
@@ -1110,13 +1108,8 @@ namespace frametop_monitors {
     });
     // KScreen not answering all that while: every home is tried, and KWin's script skips a window
     // whose output isn't there.
-    auto on = homes;
-    if (now) {
-      on.clear();
-      for (const auto &m : now->monitors) {
-        if (m.on) on.insert(m.id);
-      }
-    } else {
+    const auto on = now ? outputs_on(*now) : homes;
+    if (!now) {
       log("KScreen didn't answer after the desk layout was written: the windows go back all the same");
     }
     const auto windows = platform_.windows();

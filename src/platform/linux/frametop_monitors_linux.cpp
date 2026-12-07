@@ -107,7 +107,8 @@ namespace platf {
     class kwin_windows_t final: public frametop_monitors_kscreen::windows_link_t {
     public:
       std::optional<json> run(const std::vector<std::string> &arguments) override {
-        const bool machine = std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr;
+        const char *host = std::getenv("VIBEPOLLO_MACHINE_HOST");  // set and not empty: the machine service
+        const bool machine = host && *host;
         std::vector<std::string> request {machine ? "kwin-windows" : "--kwin-windows"};
         request.insert(request.end(), arguments.begin(), arguments.end());
         const auto result = run_helper(machine ? SESSION_EXEC : WINDOW_RUNNER, request, machine);
