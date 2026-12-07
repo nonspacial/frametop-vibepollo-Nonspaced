@@ -5,8 +5,8 @@
  *        to that script's runner (vibepollo-app-focus --kwin-windows, in the desktop session; the
  *        session broker's "kwin-windows" for the machine service).
  *
- * A move travels as one argument, "ID|OUTPUT|X|Y|W|H|OUTPUT|X|Y|W|H|F" (where the window is now,
- * where it goes, and whether it's fitted now, 0 or 1): KWin's internalId ({8-4-4-4-12} hex), connector names (letters, digits, '-' and
+ * A move travels as one argument, "ID|OUTPUT|X|Y|W|H|OUTPUT|X|Y|W|H|F|M|T" (where the window is now,
+ * where it goes, and its state now: full-screen 0 or 1, maximise mode 0 to 3, tiled 0 or 1): KWin's internalId ({8-4-4-4-12} hex), connector names (letters, digits, '-' and
  * '_') and integers, each checked on both sides, so nothing the host sends is ever code in the
  * script; the script gets them back as JSON.
  */
@@ -70,7 +70,10 @@ namespace frametop_kwin_windows {
       return w.output + "|" + std::to_string(w.x) + "|" + std::to_string(w.y) + "|" + std::to_string(w.width) + "|" +
              std::to_string(w.height);
     };
-    return move.from.id + "|" + place(move.from) + "|" + place(move.to) + (move.from.fitted ? "|1" : "|0");
+    const auto &f = move.from;
+    if (f.maximize < 0 || f.maximize > 3) return {};
+    return f.id + "|" + place(f) + "|" + place(move.to) + (f.full_screen ? "|1|" : "|0|") + std::to_string(f.maximize) +
+           (f.tiled ? "|1" : "|0");
   }
 
   /// The move an argument carries, or nullopt for anything else.
@@ -83,7 +86,13 @@ namespace frametop_kwin_windows {
       if (bar == std::string_view::npos) break;
       argument.remove_prefix(bar + 1);
     }
-    if (parts.size() != 12 || (parts[11] != "0" && parts[11] != "1")) return std::nullopt;
+    const auto flag = [](std::string_view text) {
+      return text == "0" || text == "1";
+    };
+    if (parts.size() != 14 || !flag(parts[11]) || !flag(parts[13]) || parts[12].size() != 1 || parts[12][0] < '0' ||
+        parts[12][0] > '3') {
+      return std::nullopt;
+    }
     const auto number = [](std::string_view text, int &out) {
       if (text.empty() || text.size() > 8) return false;
       const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
@@ -99,12 +108,15 @@ namespace frametop_kwin_windows {
       return std::nullopt;
     }
     if (!sane(move.from) || !sane(move.to)) return std::nullopt;
-    move.from.fitted = parts[11] == "1";
+    move.from.full_screen = parts[11] == "1";
+    move.from.maximize = parts[12][0] - '0';
+    move.from.tiled = parts[13] == "1";
     return move;
   }
 
   inline nlohmann::json to_json(const window_t &w) {
-    return {{"output", w.output}, {"x", w.x}, {"y", w.y}, {"width", w.width}, {"height", w.height}, {"fitted", w.fitted}};
+    return {{"output", w.output}, {"x", w.x}, {"y", w.y}, {"width", w.width}, {"height", w.height},
+            {"full_screen", w.full_screen}, {"maximize", w.maximize}, {"tiled", w.tiled}};
   }
 
   /// One window of the script's answer, or nullopt.
@@ -121,9 +133,16 @@ namespace frametop_kwin_windows {
       return v > -max_coordinate && v < max_coordinate;
     };
     if (!in_int(value["x"]) || !in_int(value["y"]) || !in_int(value["width"]) || !in_int(value["height"])) return std::nullopt;
-    if (value.contains("fitted") && !value["fitted"].is_boolean()) return std::nullopt;
+    for (const auto *key : {"full_screen", "tiled"}) {
+      if (value.contains(key) && !value[key].is_boolean()) return std::nullopt;
+    }
+    if (value.contains("maximize") &&
+        (!value["maximize"].is_number_integer() || value["maximize"].get<long long>() < 0 || value["maximize"].get<long long>() > 3)) {
+      return std::nullopt;
+    }
     window_t w {value["id"].get<std::string>(), value["output"].get<std::string>(), value["x"].get<int>(), value["y"].get<int>(),
-                value["width"].get<int>(), value["height"].get<int>(), value.value("fitted", false)};
+                value["width"].get<int>(), value["height"].get<int>(),
+                value.value("full_screen", false), value.value("maximize", 0), value.value("tiled", false)};
     if (!sane(w)) return std::nullopt;
     return w;
   }
@@ -173,9 +192,10 @@ namespace frametop_kwin_windows {
     return "var request=" + request.dump(-1, ' ', true) + R"JS(;
 var result={windows:[],moved:[],skipped:[]};
 function eligible(w){return !!w&&!w.deleted&&!!w.managed&&(!!w.normalWindow||!!w.dialog||!!w.utility)&&!!w.output;}
-function place(w){var o=w.output.geometry,g=w.frameGeometry;return {id:String(w.internalId),output:String(w.output.name),x:Math.round(g.x-o.x),y:Math.round(g.y-o.y),width:Math.round(g.width),height:Math.round(g.height),fitted:fitted(w)};}
+function place(w){var o=w.output.geometry,g=w.frameGeometry;return {id:String(w.internalId),output:String(w.output.name),x:Math.round(g.x-o.x),y:Math.round(g.y-o.y),width:Math.round(g.width),height:Math.round(g.height),full_screen:!!w.fullScreen,maximize:w.maximizeMode===undefined?0:Number(w.maximizeMode),tiled:!!w.tile};}
 function near(a,b){return a.output===b.output&&Math.abs(a.x-b.x)<=1&&Math.abs(a.y-b.y)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;}
-function still(w,from){var p=place(w);return near(p,from)&&p.fitted===!!from.fitted;}
+// Where it was read, each part of its state too (full-screen, maximise mode, tiled).
+function still(w,from){var p=place(w);return near(p,from)&&p.full_screen===!!from.full_screen&&p.maximize===Number(from.maximize||0)&&p.tiled===!!from.tiled;}
 function fitted(w){return !!w.fullScreen||(w.maximizeMode!==undefined&&Number(w.maximizeMode)!==0)||!!w.tile;}
 var windows=workspace.windowList();
 if(!request.moves){

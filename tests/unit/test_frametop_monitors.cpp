@@ -2985,27 +2985,37 @@ TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
   EXPECT_TRUE(evacuated({"w", "Virtual-1", 3000, 50, 800, 600}, {"w", "A", 1920, 50, 800, 600}, on)) << "2560 - min(800, 2560 / 4)";
   window_t max_placed {"w", "Virtual-1", 0, 0, 2259, 1271};
   window_t max_now {"w", "A", 0, 0, 2560, 1600};
-  max_placed.fitted = max_now.fitted = true;
+  max_placed.maximize = max_now.maximize = 3;
   // Sol S1 (round 3): a fitted window's reads can't tell KWin's fitting from its user's snap or
   // maximise, so it's left where it is.
   EXPECT_FALSE(evacuated(max_placed, max_now, on));
   EXPECT_FALSE(evacuated(max_placed, {"w", "A", 0, 0, 2560, 1600}, on)) << "no longer fitted: its user's";
   window_t snapped {"w", "A", 100, 50, 800, 600};
-  snapped.fitted = true;
+  snapped.tiled = true;
   EXPECT_FALSE(evacuated(placed, snapped, on)) << "the same geometry, fitted since: its user's";
   // A change of fitted state alone is a move.
   EXPECT_FALSE(same_place(placed, snapped));
+  // Sol S1 (round 4): and of any part of it, the frame unchanged.
+  auto maximised = placed, full = placed, vertical = placed, tiled = placed;
+  maximised.maximize = 3;
+  full.maximize = 3, full.full_screen = true;
+  vertical.maximize = 1;
+  tiled.maximize = 3, tiled.tiled = true;
+  EXPECT_TRUE(same_place(maximised, maximised));
+  EXPECT_FALSE(same_place(maximised, full)) << "maximised, then full-screen";
+  EXPECT_FALSE(same_place(maximised, vertical)) << "maximised, then only vertically";
+  EXPECT_FALSE(same_place(maximised, tiled)) << "maximised, then tiled";
 }
 
 TEST_F(FrametopWindowReturn, AMaximisedWindowSnappedAfterItsVirtualMonitorGoesIsLeft) {
   // Sol S1 (round 3): KWin had w1 maximised on the virtual monitor; the cleanup takes the monitor
   // away and KWin fits w1 on A, and its user snaps it to A's left half before the next read.
   platform.evacuate_to = "Virtual-1";
-  platform.wins = {{"w1", "B", 0, 0, 2560, 1600, true}};
+  platform.wins = {{"w1", "B", 0, 0, 2560, 1600, false, 3}};
   virtual_monitor("Virtual-1");
   host_restore = [this] {
     platform.turn_off("Virtual-1");
-    platform.window("w1") = {"w1", "A", 0, 0, 1280, 1600, true};
+    platform.window("w1") = {"w1", "A", 0, 0, 1280, 1600, false, 0, true};
   };
   auto manager = make();
   ASSERT_EQ(manager.set_plan(controlled()), "");
@@ -3014,7 +3024,7 @@ TEST_F(FrametopWindowReturn, AMaximisedWindowSnappedAfterItsVirtualMonitorGoesIs
   ASSERT_EQ(platform.window("w1").output, "Virtual-1");
   end(lease);
   ASSERT_TRUE(desk_is_back());
-  EXPECT_TRUE(at("w1", {"w1", "A", 0, 0, 1280, 1600, true})) << "left where its user snapped it";
+  EXPECT_TRUE(at("w1", {"w1", "A", 0, 0, 1280, 1600, false, 0, true})) << "left where its user snapped it";
 }
 
 TEST_F(FrametopWindowReturn, AWindowWhoseFittedStateChangedBetweenReadsIsLeft) {
@@ -3024,10 +3034,26 @@ TEST_F(FrametopWindowReturn, AWindowWhoseFittedStateChangedBetweenReadsIsLeft) {
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
   ASSERT_EQ(platform.window("w1").output, "A");
-  platform.window("w1").fitted = true;
+  platform.window("w1").maximize = 3;
   end(lease);
   ASSERT_TRUE(desk_is_back());
   EXPECT_EQ(platform.window("w1").output, "A");
+}
+
+TEST_F(FrametopWindowReturn, AMaximisedWindowMadeFullScreenWithTheSameFrameIsLeft) {
+  // Sol S1 (round 4): w1 is maximised on B, which has no panel space reserved, and KWin keeps it
+  // maximised on A. Its user makes it full-screen there: the frame doesn't change, the state does.
+  platform.wins = {{"w1", "B", 0, 0, 2560, 1600, false, 3}};
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "A");
+  platform.window("w1").full_screen = true;
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_EQ(platform.window("w1").output, "A") << "left full-screen where its user made it so";
+  EXPECT_TRUE(platform.moved.empty() || platform.moved.back().empty());
 }
 
 TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {

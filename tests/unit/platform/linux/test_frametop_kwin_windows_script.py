@@ -79,8 +79,8 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
                    window(id2, dp, 5, 6, 300, 200, {normalWindow: false, dialog: true})];
   const result = run({}, [dp, hdmi], windows);
   assert.deepStrictEqual(result.windows, [
-    {id: id1, output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700, fitted: false},
-    {id: id2, output: 'DP-2', x: 5, y: 6, width: 300, height: 200, fitted: false}]);
+    {id: id1, output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700, full_screen: false, maximize: 0, tiled: false},
+    {id: id2, output: 'DP-2', x: 5, y: 6, width: 300, height: 200, full_screen: false, maximize: 0, tiled: false}]);
   assert.deepStrictEqual(result.moved, []);
 }
 
@@ -104,14 +104,14 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   const max = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
   const fixed = window(id2, hdmi, 10, 10, 100, 100, {moveableAcrossScreens: false});
   const result = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
     {id: id2, from: {output: 'HDMI-A-1', x: 10, y: 10, width: 100, height: 100}, to: {output: 'DP-2', x: 10, y: 10, width: 100, height: 100}},
   ]}, [dp, hdmi], [max, fixed]);
   assert.deepStrictEqual(result.moved, [id1]);
   assert.strictEqual(max._output, dp);
   assert.deepStrictEqual(result.skipped, [id2]);
   const gone = run({moves: [
-    {id: id1, from: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080, fitted: true}, to: {output: 'DP-9', x: 0, y: 0, width: 10, height: 10}},
+    {id: id1, from: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080, maximize: 3}, to: {output: 'DP-9', x: 0, y: 0, width: 10, height: 10}},
   ]}, [dp, hdmi], [max]);
   assert.deepStrictEqual(gone.skipped, [id1]);
 }
@@ -132,13 +132,13 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   const parent = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
   const dialog = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transientFor: parent});
   const alone = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [parent, dialog]);
   assert.deepStrictEqual(alone.skipped, [id1]);
   assert.strictEqual(parent._output, hdmi);
   assert.deepStrictEqual(rel(dialog), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the dialog stays put');
   const both = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
     {id: id2, from: {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, to: {output: 'DP-2', x: 40, y: 50, width: 300, height: 200}},
   ]}, [dp, hdmi], [parent, dialog]);
   assert.deepStrictEqual(both.moved.sort(), [id1, id2].sort());
@@ -149,7 +149,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   const d2 = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transientFor: p2});
   const reversed = run({moves: [
     {id: id2, from: {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, to: {output: 'DP-2', x: 40, y: 50, width: 300, height: 200}},
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [d2, p2]);
   assert.deepStrictEqual(reversed.moved.sort(), [id1, id2].sort());
   assert.deepStrictEqual(rel(d2), {output: 'DP-2', x: 40, y: 50, width: 300, height: 200});
@@ -161,7 +161,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   const group = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transient: true, pid: 7});
   parent._groupTransients = [group];
   const result = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [parent, group]);
   assert.deepStrictEqual(result.skipped, [id1]);
   assert.deepStrictEqual(rel(group), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the group dialog stays put');
@@ -174,17 +174,29 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   const group = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transient: true, pid: 9});
   parent._groupTransients = [group];
   const result = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 3}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [parent, group]);
   assert.deepStrictEqual(result.skipped, [id1]);
   assert.deepStrictEqual(rel(group), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the group dialog stays put');
 }
 
-// Its fitted state is checked too: one maximised since it was read is its user's.
+// Its state is checked too: one maximised since it was read is its user's.
 {
   const w1 = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
   const result = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: false}, to: {output: 'DP-2', x: 0, y: 0, width: 800, height: 600}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, maximize: 0}, to: {output: 'DP-2', x: 0, y: 0, width: 800, height: 600}},
+  ]}, [dp, hdmi], [w1]);
+  assert.deepStrictEqual(result.skipped, [id1]);
+  assert.strictEqual(w1._output, hdmi);
+}
+
+// Sol S1 (round 4): a maximised window made full-screen with the same frame (no panel space on its
+// output) is its user's: each part of its state is checked against the read.
+{
+  const w1 = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3, fullScreen: true});
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, full_screen: false, maximize: 3, tiled: false},
+     to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [w1]);
   assert.deepStrictEqual(result.skipped, [id1]);
   assert.strictEqual(w1._output, hdmi);
@@ -194,7 +206,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
 {
   const full = window(id1, hdmi, 0, 0, 3072, 1728, {fullScreen: true, moveable: false});
   const result = run({moves: [
-    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, fitted: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728, full_screen: true}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
   ]}, [dp, hdmi], [full]);
   assert.deepStrictEqual(result.moved, [id1]);
   assert.strictEqual(full._output, dp);

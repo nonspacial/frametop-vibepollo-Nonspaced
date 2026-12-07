@@ -386,30 +386,45 @@ TEST(FrametopKWinWindows, TheWindowsAreReadFromTheScriptsAnswer) {
 TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
   const window_move_t move {{id1, "HDMI-A-1", 200, 100, 1000, 700}, {id1, "DP-2", -20, 30, 1000, 700}};
   const auto word = kw::move_argument(move);
-  EXPECT_EQ(word, id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0");
+  EXPECT_EQ(word, id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0|0|0");
   const auto back = kw::parse_move(word);
   ASSERT_TRUE(back);
   EXPECT_TRUE(same_place(back->from, move.from));
   EXPECT_TRUE(same_place(back->to, move.to));
-  auto fitted = move;
-  fitted.from.fitted = true;
-  ASSERT_TRUE(kw::parse_move(kw::move_argument(fitted)));
-  EXPECT_TRUE(kw::parse_move(kw::move_argument(fitted))->from.fitted) << "its fitted state is checked too";
-  EXPECT_FALSE(kw::parse_move(id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|2"));
+  // Each part of its state travels, for the script's own check.
+  auto state = move;
+  state.from.full_screen = true, state.from.maximize = 2, state.from.tiled = true;
+  EXPECT_EQ(kw::move_argument(state), id1 + "|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|1|2|1");
+  const auto state_back = kw::parse_move(kw::move_argument(state));
+  ASSERT_TRUE(state_back);
+  EXPECT_TRUE(same_place(state_back->from, state.from));
+  state.from.maximize = 4;
+  EXPECT_EQ(kw::move_argument(state), "") << "not a maximise mode";
   // Nothing but an id, connector names and integers is carried, on either side.
   EXPECT_EQ(kw::move_argument({{id1, "DP-2'+x", 0, 0, 1, 1}, {id1, "DP-2", 0, 0, 1, 1}}), "");
   EXPECT_EQ(kw::move_argument({{id1, "DP-2", 0, 0, 1, 1}, {id2, "DP-2", 0, 0, 1, 1}}), "") << "not the same window";
-  for (const auto *bad : {"{x}|DP-2|0|0|1|1|DP-2|0|0|1|1", "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP 2|0|0|1|1",
-                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1",
-                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|0",
-                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0x1|0|1|1|DP-2|0|0|1|1",
-                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|",
+  // Sol S7: each case has every field, so it's refused for its own reason.
+  const std::string good = "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0";
+  ASSERT_TRUE(kw::parse_move(good)) << "the base the cases below each change one thing of";
+  for (const auto *bad : {"{x}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0",  // not KWin's id
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP 2|0|0|1|1|0|0|0",  // not a connector
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|0|0|0|0",  // no height
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0x1|0|1|1|DP-2|0|0|1|1|0|0|0",  // not a number
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|2|0|0",  // full-screen 2
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|4|0",  // maximise mode 4
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|x"}) {  // tiled x
+    EXPECT_FALSE(kw::parse_move(bad)) << bad;
+  }
+  // Missing or extra fields.
+  for (const auto *bad : {"{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0|",
+                          "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0|0",
                           "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1"}) {
     EXPECT_FALSE(kw::parse_move(bad)) << bad;
   }
   // The script gets them as JSON data, in ASCII.
   const auto script = kw::script(std::vector<window_move_t> {move}, ":1.42");
-  EXPECT_NE(script.find("\"to\":{\"fitted\":false,\"height\":700,\"output\":\"DP-2\",\"width\":1000,\"x\":-20,\"y\":30}"), std::string::npos);
+  EXPECT_NE(script.find("\"to\":{\"full_screen\":false,\"height\":700,\"maximize\":0,\"output\":\"DP-2\",\"tiled\":false,\"width\":1000,\"x\":-20,\"y\":30}"), std::string::npos);
   EXPECT_NE(script.find("callDBus(\":1.42\","), std::string::npos);
   EXPECT_NE(kw::script(std::nullopt, ":1.42").find("var request={};"), std::string::npos) << "a list";
 }

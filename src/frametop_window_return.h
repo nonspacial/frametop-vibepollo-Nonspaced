@@ -41,7 +41,15 @@ namespace frametop_monitors {
     int y = 0;
     int width = 0;
     int height = 0;
-    bool fitted = false;  ///< maximised, full-screen or tiled: KWin fits it to its output
+    // Its state, each part apart (any change of one is a move by its user): KWin fits a window in
+    // any of them to its output.
+    bool full_screen = false;
+    int maximize = 0;  ///< KWin's MaximizeMode: 0 none, 1 vertical, 2 horizontal, 3 full
+    bool tiled = false;  ///< quick or custom tiled
+
+    bool fitted() const {
+      return full_screen || maximize != 0 || tiled;
+    }
   };
 
   /// An output's logical size (0: not known).
@@ -62,7 +70,7 @@ namespace frametop_monitors {
   inline bool evacuated(const window_t &placed, const window_t &now, const outputs_t &on) {
     const auto there = on.find(now.output);
     if (now.id != placed.id || on.contains(placed.output) || there == on.end()) return false;
-    if (placed.fitted || now.fitted) return false;
+    if (placed.fitted() || now.fitted()) return false;
     const auto near = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
@@ -78,14 +86,16 @@ namespace frametop_monitors {
            near(now.y, kept_in(placed.y, placed.height, there->second.height));
   }
 
-  /// Whether two places are the same window in the same place: the same output, the same fitted
-  /// state, and the geometry within a logical pixel each way (KWin's geometry is fractional at
-  /// fractional scales).
+  /// Whether two places are the same window in the same place: the same output, each part of its
+  /// state the same (full-screen, maximise mode, tiled: a change of one with the frame unchanged is
+  /// still its user's), and the geometry within a logical pixel each way (KWin's geometry is
+  /// fractional at fractional scales).
   inline bool same_place(const window_t &a, const window_t &b) {
     const auto near = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
-    return a.id == b.id && a.output == b.output && a.fitted == b.fitted && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) &&
+    return a.id == b.id && a.output == b.output && a.full_screen == b.full_screen && a.maximize == b.maximize &&
+           a.tiled == b.tiled && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) &&
            near(a.height, b.height);
   }
 

@@ -97,7 +97,7 @@ int main(void) {
   // checked word per window and at most 32; never on Hyprland.
   char *list[] = {"broker", "kwin-windows", "list", NULL};
   assert(kwin_windows_arguments_are_safe(3, list));
-  char *move[] = {"broker", "kwin-windows", "move", "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0", NULL};
+  char *move[] = {"broker", "kwin-windows", "move", "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|HDMI-A-1|200|100|1000|700|DP-2|-20|30|1000|700|0|3|0", NULL};
   assert(kwin_windows_arguments_are_safe(4, move));
   const char *unsafe_words[] = {"", "x;rm -rf ~", "{id}|DP 2|0|0|1|1|DP-2|0|0|1|1", "$(id)", "a'b", "a\"b", "a.b", "a/b"};
   for (size_t i = 0; i < sizeof(unsafe_words) / sizeof(unsafe_words[0]); ++i) {
