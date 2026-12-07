@@ -29,6 +29,14 @@ namespace frametop_monitors::service {
   /// A Frametop stream's hold on the plan; nullptr where monitors can't be changed.
   std::shared_ptr<void> hold();
 
+  /// A Remote Monitor stream's hold, for a client Frametop paired (is_frametop_client) where this
+  /// owns the desk layout (KDE Plasma); nullptr for any other, so stock Resume is as it was.
+  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name);
+
+  /// A client's "Disconnect Monitor" was done: Frametop's (is_frametop_client) puts the desk
+  /// layout back now if none of its streams is left (manager_t::let_go).
+  void disconnected_monitor(const std::string &client_name);
+
   /// What a stream of the existing display `id` does with the plan (hold_after without one).
   manager_t::display_use_e display_use(const std::string &id);
 

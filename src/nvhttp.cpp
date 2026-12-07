@@ -4970,6 +4970,11 @@ namespace nvhttp {
         if (synthetic_control == remote_session::control_e::disconnect_input ||
             synthetic_control == remote_session::control_e::disconnect_monitor) {
           if (decision.already_complete) {
+            // Released already (its stream's end, with the disconnect settings on): Frametop's
+            // clean exit still brings its desk layout back now.
+            if (synthetic_control == remote_session::control_e::disconnect_monitor) {
+              frametop_monitors::service::disconnected_monitor(request_client_identity.name);
+            }
             const auto completion = *remote_session::successful_control_completion(synthetic_control);
             tree.put("root.resume", 0);
             tree.put("root.gamesession", 0);
@@ -5012,6 +5017,8 @@ namespace nvhttp {
             cleanup_virtual_display_if_idle();
           }
 #endif
+          // Frametop's clean exit: with none of its streams left, the desk layout comes back now.
+          if (role == remote_session::role_e::monitor) frametop_monitors::service::disconnected_monitor(request_client_identity.name);
           const auto completion = *remote_session::successful_control_completion(synthetic_control);
           tree.put("root.resume", 0);
           tree.put("root.<xmlattr>.status_code", completion.status_code);
@@ -5290,6 +5297,10 @@ namespace nvhttp {
                           << "' captures existing display '" << *output << "' (requested '" << requested_display << "').";
         }
         if (launch_session->role == remote_session::role_e::monitor) {
+          // A Frametop client's virtual monitor holds the monitor plan too (KDE Plasma), before
+          // the monitor is made: its connect records the desk layout first, and the plan's grace
+          // after its last stream puts that back and releases the virtual monitors.
+          launch_session->frametop_monitors_hold = frametop_monitors::service::hold_virtual_monitor(request_client_identity.name);
 #ifdef __linux__
           if (!monitor_profile || !monitor_profile->target) launch_session->display_power_guard = platf::display_power::acquire();
           if ((!monitor_profile || !monitor_profile->target) && !launch_session->display_power_guard) {
@@ -8182,5 +8193,44 @@ launch_session->exact_target_hold.reset();
 #if defined(_WIN32) || defined(__linux__)
     cleanup_virtual_display_if_idle();
 #endif
+  }
+
+  bool release_frametop_monitors(const bool lifecycle_lock_held, const std::function<bool()> &still_wanted) {
+    host_stream_control::activity_guard_t activity;
+    if (!activity) return false;
+    std::vector<remote_role_owner_t> monitors;
+    {
+      std::lock_guard lock {remote_role_owners_mutex};
+      for (const auto &[_, owner] : remote_role_owners) {
+        if (owner.role == remote_session::role_e::monitor) monitors.push_back(owner);
+      }
+    }
+    {
+      // Frametop's clients by their paired name; stock clients keep their monitors for Resume.
+      std::lock_guard lock {client_mutex};
+      std::erase_if(monitors, [](const remote_role_owner_t &owner) {
+        return std::none_of(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &named) {
+          return named && named->uuid == owner.client_uuid && frametop_monitors::is_frametop_client(named->name);
+        });
+      });
+    }
+    if (monitors.empty()) return true;
+    std::unique_lock<std::mutex> lifecycle_lock(stream_lifecycle_mutex(), std::defer_lock);
+    if (!lifecycle_lock_held) lifecycle_lock.lock();
+    if (still_wanted && !still_wanted()) return true;  // a Frametop stream came back meanwhile
+    bool all = true;
+    for (const auto &owner : monitors) {
+      // As disconnect_client: only the generation seen, never a newer launch's.
+      if (remote_owner_generation(owner.client_uuid, remote_session::role_e::monitor) != owner.generation) continue;
+      if (remote_session::release_monitor(owner.client_uuid, owner.generation, "Frametop's session ended")) {
+        forget_remote_owner(owner.client_uuid, remote_session::role_e::monitor, owner.generation);
+      } else {
+        all = false;
+      }
+    }
+#if defined(_WIN32) || defined(__linux__)
+    cleanup_virtual_display_if_idle_locked();
+#endif
+    return all;
   }
 }  // namespace nvhttp

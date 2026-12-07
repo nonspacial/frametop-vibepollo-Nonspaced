@@ -9,8 +9,17 @@
  * was, unless someone has changed it since. Before the first change, every monitor's state is
  * saved through the store, so a restart after a crash puts them back too (start()).
  *
+ * On KDE Plasma it also owns the desk layout (GLOSSARY.md): a Frametop client's connect (the
+ * first hold while no Frametop stream is live) records every monitor's place, mode, scale and
+ * whether it's on, in the store with a "VR layout in force" flag, before anything changes. While
+ * the flag is set nothing is recorded: a connect then puts the recorded desk layout back first.
+ * The desk layout comes back, and Frametop's virtual monitors go, when Frametop disconnects
+ * cleanly (let_go()) or a grace after its last stream ends; a stream back within the grace keeps
+ * everything. A restore writes the recorded layout, never one read back from the desktop.
+ *
  * The operating system's side is an interface (platform_t), so the component tests drive the
- * bookkeeping with a fake one; the store and the grace timer are injected the same way.
+ * bookkeeping with a fake one; the store, the grace timer and the release of the virtual
+ * monitors are injected the same way.
  */
 #pragma once
 
@@ -21,8 +30,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace frametop_monitors {
+  /// A client Frametop paired: Frametop names each one "frametop-..." (a display panel's
+  /// "frametop-<panel>", an app window's "frametop-<host>-winN").
+  bool is_frametop_client(std::string_view name);
+
   struct platform_t {
     virtual ~platform_t() = default;
     /// "windows", "hyprland", "kscreen".
@@ -32,19 +46,28 @@ namespace frametop_monitors {
     /// Makes each target so, leaving every other monitor as it is. Monitors come on before any
     /// go off, so the desktop never runs out of outputs. "" when done, else why not.
     virtual std::string apply(const std::vector<target_t> &targets, const inventory_t &now) = 0;
+    /// Whether a monitor's `place` is its whole place in the desk layout (position, scale,
+    /// rotation, primary), so the manager owns the desk layout here (KDE Plasma).
+    virtual bool keeps_desk_layout() const {
+      return false;
+    }
   };
 
   /// Where the plan and the saved state are kept between runs.
   struct store_t {
     virtual ~store_t() = default;
     virtual std::optional<nlohmann::json> load() = 0;
-    virtual void save(const nlohmann::json &state) = 0;
+    /// False when it isn't on disk (the state in memory still holds for this run).
+    virtual bool save(const nlohmann::json &state) = 0;
   };
 
   class manager_t {
   public:
     using schedule_fn = std::function<void(std::chrono::milliseconds, std::function<void()>)>;
     using log_fn = std::function<void(const std::string &)>;
+    /// Releases the virtual monitors Frametop's clients retain; true when none is left. `in_hold`:
+    /// called from inside hold(), on the thread (and under the locks) of the stream taking it.
+    using release_fn = std::function<bool(bool in_hold)>;
 
     /// After the last stream ends, the plan holds this long, so a reconnect doesn't flash the
     /// monitors back on. Frametop lets go of the plan itself when its user does (an empty plan),
@@ -55,14 +78,24 @@ namespace frametop_monitors {
     static constexpr std::chrono::milliseconds recheck_after {std::chrono::seconds {3}};
 
     manager_t(platform_t &platform, store_t &store, schedule_fn schedule, std::chrono::milliseconds grace = default_grace,
-              log_fn log = {});
+              log_fn log = {}, release_fn release = {});
 
-    /// Reads the store: the plan, and puts back what a previous run left changed. False while
-    /// that couldn't be done yet (the caller may try again).
+    /// Reads the store: the plan, and puts back what a previous run left changed (the recorded
+    /// desk layout where it left the flag set). False while that couldn't be done yet (the
+    /// caller may try again).
     bool start();
 
-    /// A Frametop display stream: the plan applies while any hold lives, and for the grace after.
+    /// A Frametop stream (a display, or on KDE a virtual monitor): the plan applies while any
+    /// hold lives, and for the grace after. The first one while no Frametop stream is live is
+    /// Frametop's connect: it records the desk layout, or with the flag set puts it back first.
     std::shared_ptr<void> hold();
+
+    /// Frametop let go cleanly ("Disconnect Monitor" from its last stream): with no hold left,
+    /// the desk layout comes back and the virtual monitors go now, not a grace later.
+    void let_go();
+
+    /// Whether a hold here records and restores the desk layout (KDE Plasma).
+    bool keeps_desk_layout() const;
 
     /// At a clean shutdown, once the streams are gone: puts every monitor back now, not a
     /// grace later (start() puts back what this couldn't). Called once nothing can take a hold
@@ -96,7 +129,8 @@ namespace frametop_monitors {
     /// After the grace, puts the monitors back unless a stream came (or another call moved
     /// the generation); tries again while that fails.
     void restore_later_locked(std::uint64_t generation);
-    void save_locked();
+    /// False when the store couldn't write it.
+    bool save_locked();
     /// What a change cut short by a crash got to: a pending target the monitor is now in, or one
     /// it's partly in (no longer as saved), counts as made, so it goes back; the rest as never made.
     void settle_pending_locked(const inventory_t &now);
@@ -113,12 +147,25 @@ namespace frametop_monitors {
     bool apply_once_locked();
     /// Puts back every monitor this changed; false if some couldn't be (kept for later).
     bool restore_all_locked();
+    /// The desk layout as it is now, with every monitor the plan changed as it was before that:
+    /// into desk_ with the flag, and to the store. False when the monitors can't be read.
+    bool record_desk_locked();
+    /// Writes desk_ to the monitors there now (all its places, modes, scales, on or off). With
+    /// `end`, the flag and the record go once it's done. False when it wasn't (both kept).
+    bool write_desk_locked(bool end);
+    /// Frametop's virtual monitors go (release_), outside the lock. False when one stays; true
+    /// as well when a stream came meanwhile (`in_hold` false): it owns them now.
+    bool release_virtual(std::unique_lock<std::mutex> &lock, bool in_hold, bool *stale);
+    /// The end of a Frametop session: the virtual monitors go, then the desk layout comes back
+    /// (or, without one, what the plan changed). False while some of it couldn't be done.
+    bool put_back(std::unique_lock<std::mutex> &lock);
 
     platform_t &platform_;
     store_t &store_;
     schedule_fn schedule_;
     std::chrono::milliseconds grace_;
     log_fn log_;
+    release_fn release_;
 
     mutable std::mutex mutex_;
     plan_t plan_;
@@ -133,5 +180,10 @@ namespace frametop_monitors {
     bool held_ = false;  // a stream came since this started: it owns what's changed
     std::uint64_t generation_ = 0;  // a pending grace or recheck is stale once this moves
     std::string last_error_;
+    // The desk layout (KDE): recorded at Frametop's connect, with the flag that a VR layout is in
+    // force; both in the store, so a restart puts it back. Nothing is recorded while it's set.
+    std::optional<std::vector<monitor_t>> desk_;
+    bool live_ = false;  // a Frametop session in this run: its streams, then its grace
+    bool release_pending_ = false;  // Frametop's virtual monitors may still be there
   };
 }  // namespace frametop_monitors

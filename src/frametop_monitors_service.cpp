@@ -6,6 +6,7 @@
 
 #include "src/config.h"
 #include "src/logging.h"
+#include "src/nvhttp.h"
 #include "src/state_storage.h"
 
 #include <boost/property_tree/ptree.hpp>  // state_storage overloads on it
@@ -22,15 +23,25 @@ namespace frametop_monitors::service {
     public:
       std::optional<nlohmann::json> load() override {
         nlohmann::json tree;
-        if (statefile::load_json(path(), tree) != statefile::json_load_result_e::loaded || !tree.is_object()) return std::nullopt;
-        return tree;
+        const auto result = statefile::load_json(path(), tree);
+        if (result == statefile::json_load_result_e::loaded && tree.is_object()) return tree;
+        if (result != statefile::json_load_result_e::missing) {
+          // The next save writes over it: keep a copy (a desk layout in it is put back by hand).
+          std::error_code ec;
+          std::filesystem::copy_file(path(), path() + ".unreadable", std::filesystem::copy_options::overwrite_existing, ec);
+          BOOST_LOG(warning) << "Frametop monitors: couldn't read " << path() << (ec ? "" : " (kept as .unreadable)")
+                             << ": started without a saved plan or desk layout";
+        }
+        return std::nullopt;
       }
 
-      void save(const nlohmann::json &state) override {
+      bool save(const nlohmann::json &state) override {
         try {
           statefile::write_json_atomic(path(), state);
+          return true;
         } catch (const std::exception &e) {
           BOOST_LOG(warning) << "Frametop monitors: couldn't save " << path() << ": " << e.what();
+          return false;
         }
       }
 
@@ -66,7 +77,17 @@ namespace frametop_monitors::service {
       static service_t *const service = [] {
         auto *s = new service_t;
         s->platform = platf::make_frametop_monitors();
-        if (s->platform) s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log);
+        if (s->platform) {
+          // Frametop's retained virtual monitors go with its session. Only while none of its
+          // streams holds (checked again under the stream lifecycle gate): a stream that came
+          // since keeps them. Inside hold() its launch holds that gate already.
+          auto release = [s](bool in_hold) {
+            return nvhttp::release_frametop_monitors(in_hold, [s, in_hold] {
+              return in_hold || s->manager->holders() == 0;
+            });
+          };
+          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, release);
+        }
         return s;
       }();
       return service;
@@ -94,6 +115,17 @@ namespace frametop_monitors::service {
   std::shared_ptr<void> hold() {
     auto *manager = instance()->manager.get();
     return manager ? manager->hold() : nullptr;
+  }
+
+  std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name) {
+    auto *manager = instance()->manager.get();
+    if (!manager || !manager->keeps_desk_layout() || !is_frametop_client(client_name)) return nullptr;
+    return manager->hold();
+  }
+
+  void disconnected_monitor(const std::string &client_name) {
+    auto *manager = instance()->manager.get();
+    if (manager && is_frametop_client(client_name)) manager->let_go();
   }
 
   manager_t::display_use_e display_use(const std::string &id) {

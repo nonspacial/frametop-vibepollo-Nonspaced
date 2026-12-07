@@ -8,6 +8,7 @@
 #include "src/platform/linux/frametop_monitors_hyprland.h"
 #include "src/platform/linux/frametop_monitors_kscreen.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -283,4 +284,24 @@ TEST(FrametopMonitorsKScreen, ArgumentsRefuseWhatIsNotThere) {
   target_t no_mode {"HDMI-A-1", true, video_mode_t {800, 600, 60000}, json::object()};
   EXPECT_TRUE(kscreen::arguments_for({no_mode}, kscreen_config(), &error).empty());
   EXPECT_TRUE(kscreen::arguments_for({missing}, json::object(), &error).empty());
+}
+
+TEST(FrametopMonitorsKScreen, OwnsTheDeskLayoutAndWritesItsWholePlace) {
+  EXPECT_TRUE(kscreen::platform_t(nullptr, never_virtual).keeps_desk_layout());
+  EXPECT_FALSE(hypr::platform_t(nullptr, never_virtual).keeps_desk_layout()) << "Hyprland's grace is the plan's own";
+  // A desk layout target: the place recorded from kscreen-doctor -j, written whole.
+  const auto now = kscreen::parse_outputs(kscreen_config(), never_virtual);
+  ASSERT_TRUE(now);
+  const auto &was = now->monitors[0];
+  std::string error;
+  const auto arguments = kscreen::arguments_for({{was.id, true, was.mode, was.place, was.scale}}, kscreen_config(), &error);
+  ASSERT_FALSE(arguments.empty()) << error;
+  const auto has = [&](const std::string &a) {
+    return std::find(arguments.begin(), arguments.end(), a) != arguments.end();
+  };
+  EXPECT_TRUE(has("output." + was.id + ".position." + std::to_string(was.place["x"].get<int>()) + "," + std::to_string(was.place["y"].get<int>())));
+  EXPECT_TRUE(has("output." + was.id + ".priority.1"));
+  EXPECT_TRUE(std::any_of(arguments.begin(), arguments.end(), [&](const std::string &a) {
+    return a.starts_with("output." + was.id + ".scale.");
+  }));
 }

@@ -178,6 +178,10 @@ namespace platf::frametop_monitors_kscreen {
     return "kscreen";
   }
 
+  bool platform_t::keeps_desk_layout() const {
+    return true;
+  }
+
   std::optional<inventory_t> platform_t::inventory() {
     const auto configuration = link_->query();
     if (!configuration) return std::nullopt;

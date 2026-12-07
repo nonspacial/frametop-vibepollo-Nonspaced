@@ -4,7 +4,9 @@
 #include "src/frametop_monitors_layout.h"
 
 #include <algorithm>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,9 +37,14 @@ namespace {
     std::string follows;  // moves to x 0 while another monitor is off (an auto place)
     std::optional<video_mode_t> fallback;  // what a monitor goes into instead (none: it stays as it is)
     std::vector<std::vector<target_t>> applied;
+    bool desk = false;  // owns the desk layout (as KScreen)
 
     std::string backend() const override {
       return "fake";
+    }
+
+    bool keeps_desk_layout() const override {
+      return desk;
     }
 
     std::optional<inventory_t> inventory() override {
@@ -70,13 +77,16 @@ namespace {
 
   struct fake_store_t: store_t {
     std::optional<json> state;
+    bool full = false;  // the disk takes nothing
 
     std::optional<json> load() override {
       return state;
     }
 
-    void save(const json &value) override {
+    bool save(const json &value) override {
+      if (full) return false;
       state = value;
+      return true;
     }
   };
 
@@ -736,4 +746,340 @@ TEST_F(FrametopMonitors, AShutdownPutsThemBackNow) {
   timers.run_all();  // the grace, now stale
   EXPECT_TRUE(platform.get("B").on);
   EXPECT_TRUE((*store.state)["set"].empty());
+}
+
+namespace {
+  // On KDE Plasma: the desk layout's owner, with Frametop's virtual monitors released through a fake.
+  struct FrametopDeskLayout: FrametopMonitors {
+    std::vector<bool> releases;  // each call's in_hold
+    bool release_ok = true;
+    std::function<void()> while_releasing;  // runs inside a release (a stream arriving meanwhile)
+
+    void SetUp() override {
+      FrametopMonitors::SetUp();
+      platform.desk = true;
+    }
+
+    manager_t make() {
+      return manager_t(platform, store, timers.fn(), manager_t::default_grace, {}, [this](bool in_hold) {
+        releases.push_back(in_hold);
+        if (auto run = std::exchange(while_releasing, nullptr)) run();
+        return release_ok;
+      });
+    }
+
+    // Where VR put the monitors: the layout a restore must never read back.
+    void vr_layout() {
+      platform.get("A").place = {{"x", 1200}, {"y", 900}};
+      platform.get("B").place = {{"x", -2560}, {"y", 0}};
+      platform.get("B").scale = 2.0;
+    }
+
+    bool desk_is_back() {
+      return platform.get("A").place == json {{"x", 0}, {"y", 0}} && platform.get("B").place == json {{"x", 2560}, {"y", 0}} &&
+             *platform.get("B").scale == 1.0;
+    }
+
+    bool flag_on_disk() {
+      return store.state && (*store.state)["vr_layout"] == true;
+    }
+  };
+}  // namespace
+
+TEST(FrametopDeskLayoutClients, OnlyFrametopsClientsByTheirPairedName) {
+  EXPECT_TRUE(is_frametop_client("frametop-pc-screen-1"));
+  EXPECT_TRUE(is_frametop_client("frametop-pc-win2"));
+  EXPECT_TRUE(is_frametop_client("Frametop-1"));
+  EXPECT_FALSE(is_frametop_client("frametop-"));
+  EXPECT_FALSE(is_frametop_client("Moonlight on Deck"));
+  EXPECT_FALSE(is_frametop_client("my-frametop-1"));
+  EXPECT_FALSE(is_frametop_client(""));
+}
+
+TEST_F(FrametopDeskLayout, ConnectRecordsTheDeskLayoutAndSetsTheFlag) {
+  auto manager = make();
+  auto lease = manager.hold();
+  ASSERT_TRUE(flag_on_disk());
+  const auto &desk = (*store.state)["desk_layout"];
+  ASSERT_EQ(desk.size(), 2u);
+  EXPECT_EQ(desk[1]["id"], "B");
+  EXPECT_EQ(desk[1]["place"], (json {{"x", 2560}, {"y", 0}}));
+  EXPECT_TRUE(manager.state()["vr_layout"].get<bool>());
+  EXPECT_TRUE(platform.applied.empty()) << "recording changes nothing";
+  EXPECT_TRUE(releases.empty());
+}
+
+TEST_F(FrametopDeskLayout, NothingIsRecordedWhileTheFlagIsSet) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  auto second = manager.hold();  // another panel of the same session
+  EXPECT_EQ((*store.state)["desk_layout"][1]["place"], (json {{"x", 2560}, {"y", 0}})) << "the VR layout isn't recorded";
+  EXPECT_TRUE(platform.applied.empty()) << "a stream of a live session puts nothing back";
+}
+
+TEST_F(FrametopDeskLayout, AConnectWithTheFlagSetPutsTheDeskLayoutBackFirst) {
+  {
+    auto manager = make();
+    new std::shared_ptr<void>(manager.hold());  // the process dies with the VR layout in force
+  }
+  vr_layout();
+  platform.readable = false;  // the restart's own put-back can't read the desktop yet
+  auto manager = make();
+  EXPECT_FALSE(manager.start());
+  ASSERT_TRUE(flag_on_disk()) << "the flag outlives the restart";
+  platform.readable = true;
+  auto lease = manager.hold();  // Frametop connects again
+  EXPECT_TRUE(desk_is_back()) << "restored first";
+  EXPECT_TRUE(flag_on_disk()) << "still in force: Frametop is connected";
+  EXPECT_EQ((*store.state)["desk_layout"][0]["place"], (json {{"x", 0}, {"y", 0}})) << "nothing recorded over it";
+  EXPECT_EQ((*store.state)["desk_layout"][1]["place"], (json {{"x", 2560}, {"y", 0}}));
+}
+
+TEST_F(FrametopDeskLayout, AConnectAfterARestoreThatFailedPutsItBackFirst) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  platform.refuse = "busy";
+  timers.run_all();  // the grace: refused
+  ASSERT_TRUE(flag_on_disk());
+  platform.refuse.clear();
+  lease = manager.hold();  // the grace is over: this is a connect
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_EQ((*store.state)["desk_layout"][1]["place"], (json {{"x", 2560}, {"y", 0}}));
+}
+
+TEST_F(FrametopDeskLayout, ACleanDisconnectRestoresAtOnceAndReleasesTheVirtualMonitors) {
+  auto manager = make();
+  auto lease = manager.hold();
+  auto other = manager.hold();
+  vr_layout();
+  lease.reset();
+  manager.let_go();  // one panel's "Disconnect Monitor" while another streams
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(releases.empty());
+  other.reset();
+  manager.let_go();  // the last one's
+  EXPECT_TRUE(desk_is_back()) << "no grace";
+  ASSERT_EQ(releases, (std::vector<bool> {false}));
+  EXPECT_FALSE(flag_on_disk());
+  EXPECT_TRUE((*store.state)["desk_layout"].is_null());
+  const auto applied = platform.applied.size();
+  timers.run_all();  // the grace, now stale
+  EXPECT_EQ(platform.applied.size(), applied);
+  EXPECT_EQ(releases.size(), 1u);
+}
+
+TEST_F(FrametopDeskLayout, ALostStreamRestoresAfterTheGrace) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();  // the Frame vanished: its stream's teardown
+  EXPECT_FALSE(desk_is_back()) << "nothing before the grace";
+  EXPECT_TRUE(releases.empty());
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::seconds {15});
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_EQ(releases, (std::vector<bool> {false})) << "the virtual monitors go with it";
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AResumeWithinTheGraceCancelsIt) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  auto again = manager.hold();  // the Frame came back within 15 s
+  timers.run_all();  // the first grace, now stale
+  EXPECT_FALSE(desk_is_back()) << "the VR layout stays";
+  EXPECT_TRUE(releases.empty());
+  EXPECT_TRUE(platform.applied.empty()) << "a resume is no connect: nothing put back first";
+  EXPECT_TRUE(flag_on_disk());
+  again.reset();
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
+}
+
+TEST_F(FrametopDeskLayout, TheRecordAndFlagSurviveARestart) {
+  {
+    auto manager = make();
+    new std::shared_ptr<void>(manager.hold());  // a crash
+  }
+  ASSERT_TRUE(flag_on_disk());
+  vr_layout();
+  auto manager = make();
+  EXPECT_TRUE(manager.start()) << "read back from the store";
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+  auto lease = manager.hold();  // the next connect records again
+  EXPECT_TRUE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, ARestoreWritesTheRecordedLayoutNotAReRead) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  timers.run_all();
+  ASSERT_FALSE(platform.applied.empty());
+  const auto &targets = platform.applied.back();
+  ASSERT_EQ(targets.size(), 2u);
+  for (const auto &t : targets) {
+    EXPECT_TRUE(t.on);
+    EXPECT_EQ(t.place, (json {{"x", t.id == "A" ? 0 : 2560}, {"y", 0}})) << t.id << ": as recorded";
+    ASSERT_TRUE(t.scale);
+    EXPECT_DOUBLE_EQ(*t.scale, 1.0) << t.id;
+    ASSERT_TRUE(t.mode);
+    EXPECT_TRUE(same_mode(*t.mode, hi));
+  }
+}
+
+TEST_F(FrametopDeskLayout, ThePlanIsUndoneByTheDeskLayout) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(off("B")), "");
+  auto lease = manager.hold();
+  ASSERT_FALSE(platform.get("B").on);
+  EXPECT_EQ((*store.state)["desk_layout"][1]["on"], true) << "recorded before the plan applied";
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(platform.get("B").on);
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_TRUE((*store.state)["set"].empty());
+}
+
+TEST_F(FrametopDeskLayout, AMonitorTheRecordHasOffGoesBackOff) {
+  platform.get("B").on = false;
+  platform.get("B").mode.reset();
+  auto manager = make();
+  auto lease = manager.hold();
+  platform.get("B").on = true;  // VR turned it on
+  platform.get("B").mode = hi;
+  lease.reset();
+  timers.run_all();
+  EXPECT_FALSE(platform.get("B").on);
+  EXPECT_TRUE(platform.get("A").on);
+}
+
+TEST_F(FrametopDeskLayout, ARestoreThatFailsKeepsTheRecordAndTriesAgain) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  platform.refuse = "busy";
+  timers.run_all();
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(flag_on_disk()) << "kept for the next try";
+  ASSERT_EQ(timers.pending.size(), 1u);
+  platform.refuse.clear();
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AReleaseThatFailsIsTriedAgain) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  release_ok = false;
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back()) << "the desk layout doesn't wait for it";
+  ASSERT_EQ(timers.pending.size(), 1u);
+  release_ok = true;
+  timers.run_all();
+  EXPECT_EQ(releases, (std::vector<bool> {false, false}));
+  EXPECT_TRUE(timers.pending.empty());
+}
+
+TEST_F(FrametopDeskLayout, AStreamArrivingWhileReleasingOwnsTheSession) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  std::shared_ptr<void> again;
+  while_releasing = [&] {
+    again = manager.hold();  // a launch reaches hold() while the grace's release runs
+  };
+  timers.run_all();
+  EXPECT_EQ(releases, (std::vector<bool> {false, true})) << "the connect put the desk layout back first, itself";
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_TRUE(flag_on_disk()) << "the stale grace didn't end the new session";
+  EXPECT_EQ(manager.holders(), 1);
+  again.reset();
+  timers.run_all();
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, UnreadableMonitorsAtConnectAreRecordedByTheNextStream) {
+  platform.readable = false;
+  auto manager = make();
+  auto lease = manager.hold();
+  EXPECT_FALSE(store.state && flag_on_disk()) << "nothing to record";
+  platform.readable = true;
+  auto second = manager.hold();
+  EXPECT_TRUE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AFullDiskKeepsTheRecordInMemory) {
+  store.full = true;
+  auto manager = make();
+  auto lease = manager.hold();
+  EXPECT_FALSE(store.state) << "nothing reached the disk";
+  EXPECT_TRUE(manager.state()["vr_layout"].get<bool>());
+  vr_layout();
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back()) << "from memory";
+}
+
+TEST_F(FrametopDeskLayout, AFlagWithoutARecordPutsNothingHalfBack) {
+  auto bad = json::array({to_json(monitor("A", true, true)), json {{"id", 5}}});
+  for (const auto &desk : {json(nullptr), json::array(), bad}) {
+    store.state = json {{"version", 1}, {"vr_layout", true}, {"desk_layout", desk}};
+    platform.applied.clear();
+    auto manager = make();
+    EXPECT_TRUE(manager.start());
+    EXPECT_TRUE(platform.applied.empty()) << desk.dump();
+    EXPECT_FALSE(manager.state()["vr_layout"].get<bool>());
+    auto lease = manager.hold();  // recorded again at the next connect
+    EXPECT_TRUE(flag_on_disk());
+    EXPECT_EQ((*store.state)["desk_layout"].size(), 2u);
+  }
+}
+
+TEST_F(FrametopDeskLayout, AMonitorGoneOrWithoutItsModeStillLetsTheRestBack) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  platform.now.monitors.erase(platform.now.monitors.begin() + 1);  // B unplugged
+  platform.get("A").modes = {lo};  // A's desk mode is gone
+  platform.get("A").mode = lo;
+  lease.reset();
+  timers.run_all();
+  ASSERT_EQ(platform.applied.size(), 1u);
+  ASSERT_EQ(platform.applied[0].size(), 1u);
+  EXPECT_EQ(platform.applied[0][0].id, "A");
+  EXPECT_FALSE(platform.applied[0][0].mode) << "not a mode it doesn't have";
+  EXPECT_EQ(platform.get("A").place, (json {{"x", 0}, {"y", 0}}));
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AShutdownPutsTheDeskLayoutBackNow) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  manager.shut_down();
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopMonitors, NoDeskLayoutWhereThePlatformDoesntKeepOne) {
+  auto manager = make();
+  auto lease = manager.hold();
+  EXPECT_FALSE(store.state && (*store.state)["vr_layout"] == true);
+  lease.reset();
+  EXPECT_TRUE(timers.pending.empty()) << "nothing to put back, as before";
 }
