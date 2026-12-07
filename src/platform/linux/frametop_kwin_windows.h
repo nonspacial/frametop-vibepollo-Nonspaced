@@ -120,8 +120,9 @@ namespace frametop_kwin_windows {
       return v > -max_coordinate && v < max_coordinate;
     };
     if (!in_int(value["x"]) || !in_int(value["y"]) || !in_int(value["width"]) || !in_int(value["height"])) return std::nullopt;
+    if (value.contains("fitted") && !value["fitted"].is_boolean()) return std::nullopt;
     window_t w {value["id"].get<std::string>(), value["output"].get<std::string>(), value["x"].get<int>(), value["y"].get<int>(),
-                value["width"].get<int>(), value["height"].get<int>()};
+                value["width"].get<int>(), value["height"].get<int>(), value.value("fitted", false)};
     if (!sane(w)) return std::nullopt;
     return w;
   }
@@ -171,7 +172,7 @@ namespace frametop_kwin_windows {
     return "var request=" + request.dump(-1, ' ', true) + R"JS(;
 var result={windows:[],moved:[],skipped:[]};
 function eligible(w){return !!w&&!w.deleted&&!!w.managed&&(!!w.normalWindow||!!w.dialog||!!w.utility)&&!!w.output;}
-function place(w){var o=w.output.geometry,g=w.frameGeometry;return {id:String(w.internalId),output:String(w.output.name),x:Math.round(g.x-o.x),y:Math.round(g.y-o.y),width:Math.round(g.width),height:Math.round(g.height)};}
+function place(w){var o=w.output.geometry,g=w.frameGeometry;return {id:String(w.internalId),output:String(w.output.name),x:Math.round(g.x-o.x),y:Math.round(g.y-o.y),width:Math.round(g.width),height:Math.round(g.height),fitted:fitted(w)};}
 function near(a,b){return a.output===b.output&&Math.abs(a.x-b.x)<=1&&Math.abs(a.y-b.y)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;}
 function fitted(w){return !!w.fullScreen||(w.maximizeMode!==undefined&&Number(w.maximizeMode)!==0)||!!w.tile;}
 var windows=workspace.windowList();
@@ -181,7 +182,21 @@ if(!request.moves){
   var outputs={},screens=workspace.screens||[];
   for(var s=0;s<screens.length;s++)outputs[String(screens[s].name)]=screens[s];
   function find(id){for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&String(windows[k].internalId)===id)return windows[k];}return null;}
-  function under(t,w){for(var p=t.transientFor,d=0;p&&d<32;p=p.transientFor,d++){if(p===w)return true;}return false;}
+  // Every window sending w to an output carries along (KWin's Window::sendToOutput: its transients
+  // list, recursively). Scripts don't see that list, so it's built from what they do see: each
+  // window transient for one carried, and each X11 group transient (transient, transientFor null)
+  // of a carried one's process, as KWin adds those to its group's lists.
+  function carried(w){
+    var set=[w],grew=true;
+    while(grew){grew=false;
+      for(var k=0;k<windows.length;k++){var t=windows[k];
+        if(!t||t.deleted||set.indexOf(t)>=0)continue;
+        var group=!!t.transient&&!t.transientFor;
+        for(var q=0;q<set.length;q++){if((t.transientFor&&t.transientFor===set[q])||(group&&t.pid===set[q].pid)){set.push(t);grew=true;break;}}
+      }
+    }
+    return set.slice(1);
+  }
   // 1. Each move checked against the windows as they are, before any is moved: still where KWin
   // left it, its output there, and able to go (a fitted one across screens only: KWin keeps a
   // full-screen window from moving within its own).
@@ -198,7 +213,8 @@ if(!request.moves){
   for(var r=0;r<ready.length;r++){
     var e=ready[r],alone=true;
     if(!fitted(e.w)){placed.push(e);continue;}
-    for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&under(windows[k],e.w)&&!going(windows[k])){alone=false;break;}}
+    var along=carried(e.w);
+    for(var k=0;k<along.length;k++){if(!going(along[k])){alone=false;break;}}
     if(alone)sent.push(e);else result.skipped.push(e.m.id);
   }
   // 3. The fitted ones first, then each other one given its geometry (its own move only).

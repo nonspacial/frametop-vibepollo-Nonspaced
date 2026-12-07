@@ -91,6 +91,11 @@ namespace frametop_monitors {
     virtual bool keeps_desk_layout() const {
       return false;
     }
+    /// As inventory(), its query giving up after `budget` where it can be told to (a read-only
+    /// query's own timeout).
+    virtual std::optional<inventory_t> inventory_within(std::chrono::milliseconds) {
+      return inventory();
+    }
     /// The desktop's windows (KWin's, where keeps_desk_layout), each on its output
     /// (frametop_window_return.h); nullopt when they can't be read now, or aren't here.
     virtual std::optional<std::vector<window_t>> windows() {
@@ -415,6 +420,8 @@ namespace frametop_monitors {
     // to; whether a write since windows_before_locked() leaves them to be read again.
     window_return_t windows_;
     bool windows_written_ = false;
+    // A session's end took them out to send them home without the lock: connects wait meanwhile.
+    bool returning_windows_ = false;
     std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
       return std::chrono::steady_clock::now();
     };

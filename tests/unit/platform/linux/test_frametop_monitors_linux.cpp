@@ -442,3 +442,33 @@ TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
   EXPECT_EQ(platform.move_windows({moves[0]}), "");
   EXPECT_NE(kscreen::platform_t(nullptr, never_virtual).move_windows({moves[0]}), "");
 }
+
+TEST(FrametopKWinWindows, AReadWithABudgetGivesKScreensQueryThatBudget) {
+  // Sol S4: the windows' wait passes what's left of its deadline to the query itself.
+  struct link_t: kscreen::link_t {
+    std::vector<std::optional<std::chrono::milliseconds>> asked;
+
+    std::optional<json> query() override {
+      asked.push_back(std::nullopt);
+      return json {{"outputs", json::array()}};
+    }
+
+    std::optional<json> query_within(std::chrono::milliseconds budget) override {
+      asked.push_back(budget);
+      return json {{"outputs", json::array()}};
+    }
+
+    std::string apply(const std::vector<std::string> &) override {
+      return {};
+    }
+  };
+
+  auto owned = std::make_unique<link_t>();
+  auto *link = owned.get();
+  kscreen::platform_t platform(std::move(owned), never_virtual);
+  EXPECT_TRUE(platform.inventory_within(std::chrono::milliseconds {2750}));
+  EXPECT_TRUE(platform.inventory());
+  ASSERT_EQ(link->asked.size(), 2u);
+  EXPECT_EQ(link->asked[0], std::chrono::milliseconds {2750});
+  EXPECT_FALSE(link->asked[1]);
+}

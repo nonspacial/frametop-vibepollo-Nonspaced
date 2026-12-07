@@ -148,5 +148,7 @@ namespace platf::linux_private_display {
   /// kscreen-doctor arguments applied under the same gates as every display change here
   /// (through the session broker from the machine service). "" when applied, else why not.
   std::optional<nlohmann::json> kscreen_configuration();
+  /// As kscreen_configuration(), its helper given at most `budget` to answer (read-only).
+  std::optional<nlohmann::json> kscreen_configuration(std::chrono::milliseconds budget);
   std::string kscreen_apply(const std::vector<std::string> &arguments);
 }  // namespace platf::linux_private_display

@@ -24,7 +24,9 @@ function workspaceOf(outputs, windows) {
       w._geometry = Object.assign({}, o.geometry);
       const carry = (parent) => {
         for (const t of windows) {
-          if (t.transientFor !== parent) continue;
+          // Its transients list: the ones transient for it, and (X11) its group's group transients,
+          // whose transientFor is null (x11window.cpp, KWin 6.8.3).
+          if (t.transientFor !== parent && !(parent._groupTransients || []).includes(t)) continue;
           t._output = o;
           t._geometry = {x: o.geometry.x + 1, y: o.geometry.y + 1, width: t._geometry.width, height: t._geometry.height};
           carry(t);
@@ -77,8 +79,8 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
                    window(id2, dp, 5, 6, 300, 200, {normalWindow: false, dialog: true})];
   const result = run({}, [dp, hdmi], windows);
   assert.deepStrictEqual(result.windows, [
-    {id: id1, output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700},
-    {id: id2, output: 'DP-2', x: 5, y: 6, width: 300, height: 200}]);
+    {id: id1, output: 'HDMI-A-1', x: 200, y: 100, width: 1000, height: 700, fitted: false},
+    {id: id2, output: 'DP-2', x: 5, y: 6, width: 300, height: 200, fitted: false}]);
   assert.deepStrictEqual(result.moved, []);
 }
 
@@ -151,6 +153,18 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   ]}, [dp, hdmi], [d2, p2]);
   assert.deepStrictEqual(reversed.moved.sort(), [id1, id2].sort());
   assert.deepStrictEqual(rel(d2), {output: 'DP-2', x: 40, y: 50, width: 300, height: 200});
+}
+
+// Sol S2 (round 2): an Xwayland group dialog is carried along though its transientFor is null.
+{
+  const parent = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3, pid: 7});
+  const group = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transient: true, pid: 7});
+  parent._groupTransients = [group];
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+  ]}, [dp, hdmi], [parent, group]);
+  assert.deepStrictEqual(result.skipped, [id1]);
+  assert.deepStrictEqual(rel(group), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the group dialog stays put');
 }
 
 // Sol S3: a full-screen window isn't moveable within its screen, but moves across screens.

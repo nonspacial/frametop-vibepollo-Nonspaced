@@ -8,7 +8,9 @@
  * recorded where it is (its home). After the write, once it has settled, where KWin left each
  * recorded window is noted (where it was placed). Before the next write, a recorded window that is
  * no longer where it was placed was moved by its user, and is let go: it stays where they put it;
- * unless the output it was placed on has gone, when KWin moved it again.
+ * unless the output it was placed on has gone and it is now where KWin puts a window it moves off
+ * a gone output (evacuated()). The manager reads them again at each step of a session's end, so
+ * the output was seen with the window still on it just before.
  * When the desk layout is back, every recorded window still where it was last placed goes home,
  * unless its monitor isn't back; the move is checked against that place, so one its user moves
  * meanwhile (during the end's own steps too) stays.
@@ -21,6 +23,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -38,7 +41,41 @@ namespace frametop_monitors {
     int y = 0;
     int width = 0;
     int height = 0;
+    bool fitted = false;  ///< maximised, full-screen or tiled: KWin fits it to its output
   };
+
+  /// An output's logical size (0: not known).
+  struct area_t {
+    int width = 0;
+    int height = 0;
+  };
+
+  /// The outputs on, by name.
+  using outputs_t = std::map<std::string, area_t>;
+
+  /// Whether a window last seen at `placed` is now (`now`) where KWin 6.8 puts a window whose output
+  /// went (Window::checkWorkspacePosition): `placed`'s output isn't among `on` any more, and it's on
+  /// one that is, fitted there if it was fitted, else the same size at the same place from that
+  /// output's top left, pulled back in where that's past its edge (checkOffscreenPosition). Anything
+  /// else is a move by its user.
+  inline bool evacuated(const window_t &placed, const window_t &now, const outputs_t &on) {
+    const auto there = on.find(now.output);
+    if (now.id != placed.id || on.contains(placed.output) || there == on.end()) return false;
+    if (placed.fitted || now.fitted) return placed.fitted && now.fitted;
+    const auto near = [](int p, int q) {
+      return std::abs(p - q) <= 1;
+    };
+    if (!near(now.width, placed.width) || !near(now.height, placed.height)) return false;
+    // Where KWin's offscreen check puts one coordinate (`area` 0: the output's size isn't known).
+    const auto kept_in = [](int p, int size, int area) {
+      if (area <= 0) return p;
+      if (p > area) return area - std::min(size, area / 4);
+      if (p + size < 0) return std::min(size, area / 4) - size;
+      return p;
+    };
+    return near(now.x, kept_in(placed.x, placed.width, there->second.width)) &&
+           near(now.y, kept_in(placed.y, placed.height, there->second.height));
+  }
 
   /// Whether two places are the same window in the same place: the same output, and the geometry
   /// within a logical pixel each way (KWin's geometry is fractional at fractional scales).
@@ -62,18 +99,18 @@ namespace frametop_monitors {
     /// Before one of the manager's writes (or a step of a session's end): `now` the windows as
     /// they are, `going_off` the monitors the write turns off, `outputs_on` the outputs on now
     /// (nullopt: not known). A recorded window gone, or moved since the last write left it, is let
-    /// go, unless the output it was left on isn't on any more (KWin moved it off that one); each
-    /// window on a monitor going off is recorded, unless it is already (its home is where it was
-    /// before the first write that moved it).
+    /// go, unless KWin moved it off the output it was left on as that output went (evacuated());
+    /// each window on a monitor going off is recorded, unless it is already (its home is where it
+    /// was before the first write that moved it).
     void before_write(const std::vector<window_t> &now, const std::set<std::string> &going_off,
-                      const std::optional<std::set<std::string>> &outputs_on = std::nullopt) {
+                      const std::optional<outputs_t> &outputs_on = std::nullopt) {
       for (auto it = tracked_.begin(); it != tracked_.end();) {
         const auto *w = find(now, it->first);
         const auto &placed = it->second.placed;
         // Where the last write left it unknown (the windows couldn't be read then): it can't be
         // told, so it's kept.
         const bool moved = w && placed && !same_place(*w, *placed);
-        const bool by_kwin = moved && outputs_on && !outputs_on->contains(placed->output);
+        const bool by_kwin = moved && outputs_on && evacuated(*placed, *w, *outputs_on);
         if (!w || (moved && !by_kwin)) {
           it = tracked_.erase(it);
           continue;
@@ -102,18 +139,18 @@ namespace frametop_monitors {
 
     /// The desk layout is back: the moves that take each recorded window home, where its monitor
     /// is one of `on` and it isn't home already. Each is still where it was last placed (the move
-    /// is from that place: KWin's script checks it again), or KWin moved it since because the
-    /// output it was placed on isn't in `outputs_on` any more (nullopt: not known, so it can't be
-    /// told and it stays). The record is cleared.
+    /// is from that place: KWin's script checks it again), or KWin moved it off that output as it
+    /// went (evacuated() against `outputs_on`; nullopt: not known, so it can't be told and it
+    /// stays). The record is cleared.
     std::vector<window_move_t> returns(const std::vector<window_t> &now, const std::set<std::string> &on,
-                                       const std::optional<std::set<std::string>> &outputs_on) {
+                                       const std::optional<outputs_t> &outputs_on) {
       std::vector<window_move_t> moves;
       for (const auto &[id, t] : tracked_) {
         const auto *w = find(now, id);
         if (!w || !on.contains(t.home.output) || same_place(*w, t.home)) continue;
         auto from = *w;
         if (t.placed && !same_place(*w, *t.placed)) {
-          const bool by_kwin = outputs_on && !outputs_on->contains(t.placed->output);
+          const bool by_kwin = outputs_on && evacuated(*t.placed, *w, *outputs_on);
           if (!by_kwin) continue;  // its user moved it
         } else if (t.placed) {
           from = *t.placed;

@@ -229,6 +229,12 @@ namespace platf::frametop_monitors_kscreen {
     return parse_outputs(*configuration, is_virtual_);
   }
 
+  std::optional<inventory_t> platform_t::inventory_within(std::chrono::milliseconds budget) {
+    const auto configuration = link_->query_within(budget);
+    if (!configuration) return std::nullopt;
+    return parse_outputs(*configuration, is_virtual_);
+  }
+
   std::string platform_t::apply(const std::vector<target_t> &targets, const inventory_t &) {
     if (targets.empty()) return {};
     const auto configuration = link_->query();

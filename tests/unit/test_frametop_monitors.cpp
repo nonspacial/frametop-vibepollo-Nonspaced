@@ -57,6 +57,14 @@ namespace {
     std::function<void()> while_reading;  // runs inside the next read (the manager's lock held)
 
     std::function<void()> each_read;  // runs inside every read (KScreen's query taking its time)
+    std::optional<std::chrono::milliseconds> budget;  // the last read's own timeout (none: it had none)
+
+    std::optional<inventory_t> inventory_within(std::chrono::milliseconds within) override {
+      budget = within;
+      auto read = inventory();
+      budget.reset();
+      return read;
+    }
 
     std::optional<inventory_t> inventory() override {
       if (each_read) each_read();
@@ -2907,11 +2915,14 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   int reads = 0;
   bool held = false;
   std::future<int> other;  // (outlives the read: with the lock held, it ends once the lock goes)
+  std::chrono::steady_clock::time_point written {};
   platform.side_effect = [&] {  // the desk write: KScreen stops answering
     platform.slow_reads = 1000;
+    written = clock;
     platform.each_read = [&] {
       ++reads;
-      clock += std::chrono::seconds {5};
+      // The broker's query gives up after 5 s, or sooner at its own timeout.
+      clock += std::min<std::chrono::milliseconds>(std::chrono::seconds {5}, platform.budget.value_or(std::chrono::seconds {10}));
       if (reads == 1) {
         other = std::async(std::launch::async, [&] {
           return manager.holders();
@@ -2923,8 +2934,83 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   end(lease);
   platform.each_read = nullptr;
   EXPECT_LE(reads, 3) << "about settle_time on the clock, not settle_time / settle_step queries";
+  EXPECT_LE(clock - written, manager_t::settle_time) << "Sol S4: a query started near the deadline stops at it";
   EXPECT_FALSE(held) << "the manager's lock isn't held while KScreen is asked";
   EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "then KWin's own check of the output";
+}
+
+TEST_F(FrametopWindowReturn, AWindowMovedByHandOffAVirtualMonitorThatThenGoesIsLeft) {
+  // Sol S1 (round 2): KWin put w1 on the virtual monitor; the user drags it off onto A while the
+  // host's cleanup runs, and then the cleanup takes the virtual monitor away.
+  platform.evacuate_to = "Virtual-1";
+  virtual_monitor("Virtual-1");
+  while_waiting = [this] {
+    platform.window("w1") = win("w1", "A", 500, 500);
+  };
+  host_restore = [this] {
+    platform.turn_off("Virtual-1");
+  };
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "Virtual-1");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "A", 500, 500))) << "not where KWin would have put it: its user's";
+}
+
+TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
+  // As KWin 6.8's Window::checkWorkspacePosition for a window whose output went: the same size at
+  // the same place from the new output's top left, pulled back in past its edge; a fitted one
+  // fitted there.
+  const outputs_t on {{"A", {2560, 1600}}};
+  const window_t placed {"w", "Virtual-1", 100, 50, 800, 600};
+  EXPECT_TRUE(evacuated(placed, {"w", "A", 100, 50, 800, 600}, on));
+  EXPECT_FALSE(evacuated(placed, {"w", "A", 500, 500, 800, 600}, on));
+  EXPECT_FALSE(evacuated(placed, {"w", "A", 100, 50, 900, 600}, on));
+  EXPECT_FALSE(evacuated(placed, {"w", "A", 100, 50, 800, 600}, {{"A", {2560, 1600}}, {"Virtual-1", {2259, 1271}}}))
+    << "its output is still there: not moved off it";
+  EXPECT_TRUE(evacuated({"w", "Virtual-1", 3000, 50, 800, 600}, {"w", "A", 1920, 50, 800, 600}, on)) << "2560 - min(800, 2560 / 4)";
+  window_t max_placed {"w", "Virtual-1", 0, 0, 2259, 1271};
+  window_t max_now {"w", "A", 0, 0, 2560, 1600};
+  max_placed.fitted = max_now.fitted = true;
+  EXPECT_TRUE(evacuated(max_placed, max_now, on));
+  EXPECT_FALSE(evacuated(max_placed, {"w", "A", 0, 0, 2560, 1600}, on)) << "no longer fitted: its user's";
+}
+
+TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {
+  // Sol S6: a connect while the last session's windows are still going back would turn B off again
+  // with nothing recorded for w1, which is still on A; it's refused until they're back.
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  bool tried = false, refused = false;
+  std::string why, admission;
+  platform.side_effect = [&] {  // the desk write; the next read is the windows' wait
+    platform.each_read = [&] {
+      if (std::exchange(tried, true)) return;
+      admission = manager.launch_refusal();
+      auto again = manager.hold(&why);
+      refused = !again;
+      if (again) {
+        manager.set_vr_layout(layout(true));  // the new session's VR layout: B off again
+        again.reset();
+      }
+    };
+  };
+  end(lease);
+  platform.each_read = nullptr;
+  ASSERT_TRUE(tried);
+  EXPECT_TRUE(refused) << "a connect waits for the windows";
+  EXPECT_FALSE(why.empty());
+  EXPECT_FALSE(admission.empty());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+  EXPECT_EQ(manager.launch_refusal(), "");
+  auto next = manager.hold();
+  EXPECT_TRUE(next) << "and is taken once they're back";
 }
 
 TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {
