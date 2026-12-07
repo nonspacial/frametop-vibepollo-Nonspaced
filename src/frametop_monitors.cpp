@@ -811,6 +811,23 @@ namespace frametop_monitors {
         if (m.on && m.primary) was.primary = m.id;
       }
     }
+    // Each output's whole place as the snapshot had it; and the priority order as one batch: KDE
+    // renumbers priorities when outputs go off or on, so if any output's isn't as before, every
+    // output on goes back with its own (one left out could be ranked ahead of another).
+    const auto priority = [](const monitor_t &m) {
+      return m.place.is_object() && m.place.contains("priority") && m.place["priority"].is_number() ? m.place["priority"].get<int>() : 0;
+    };
+    const auto rotation = [](const monitor_t &m) {
+      return m.place.is_object() && m.place.contains("rotation") && m.place["rotation"].is_number() ? m.place["rotation"].get<int>() : 0;
+    };
+    bool order_lost = false;
+    for (const auto *list : {&before.monitors, &before.virtual_outputs}) {
+      for (const auto &b : *list) {
+        const auto *m = find(now->monitors, b.id);
+        if (!m) m = find(now->virtual_outputs, b.id);
+        if (b.on && m && priority(b) != priority(*m)) order_lost = true;
+      }
+    }
     std::vector<target_t> back;
     for (const auto &[id, o] : was.outputs) {
       const auto *m = find(now->monitors, id);
@@ -822,8 +839,10 @@ namespace frametop_monitors {
       }
       const auto *b = find(before.monitors, id);
       if (!b) b = find(before.virtual_outputs, id);
-      const bool primary_lost = b->primary != m->primary;
-      if (m->on && live_place(*m) == o.at && !primary_lost) continue;
+      was.exact[id] = *b;
+      const bool same = m->on && live_place(*m) == o.at && b->primary == m->primary && rotation(*b) == rotation(*m) &&
+                        (!b->mode || (m->mode && same_mode(*m->mode, *b->mode))) && (!b->scale || (m->scale && same_scale(*m->scale, *b->scale)));
+      if (same && !order_lost) continue;
       back.push_back({id, true, b->mode, b->place, b->scale});
     }
     if (!back.empty()) {

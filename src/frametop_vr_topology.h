@@ -66,6 +66,9 @@ namespace frametop_monitors {
     /// The monitor that must be the desktop's primary, when it's checked (a rollback's: the one
     /// before the write); empty: not checked.
     std::string primary;
+    /// Outputs checked whole (a rollback's: each as the snapshot before the write had it): mode,
+    /// scale, rotation, and the order of their priorities, as well as where and whether on.
+    std::map<std::string, monitor_t> exact;
   };
 
   /// A monitor's place in KDE's live coordinates, if it has one.
@@ -223,7 +226,8 @@ namespace frametop_monitors {
 
 /// Whether `live` is the topology, up to one move of the whole desktop (KWin keeping its top
   /// left at 0,0): every output it names on at its place (the anchor's shift applied) or off, and
-  /// its primary (if it names one) the desktop's primary.
+  /// its primary (if it names one) the desktop's primary, and its `exact` outputs whole (mode, scale,
+  /// rotation, priority order).
   /// *why names the first that isn't.
   inline bool vr_topology_holds(const vr_topology_t &topology, const inventory_t &live, std::string *why = nullptr) {
     using namespace vr_topology_detail;
@@ -249,6 +253,34 @@ namespace frametop_monitors {
       if (!holds) {
         if (why) *why = id + " isn't as the VR layout has it";
         return false;
+      }
+    }
+    if (!topology.exact.empty()) {
+      const auto num = [](const monitor_t &m, const char *key) {
+        return m.place.is_object() && m.place.contains(key) && m.place[key].is_number() ? m.place[key].get<double>() : 0.0;
+      };
+      std::vector<std::pair<double, std::string>> saved, now;
+      for (const auto &[id, was] : topology.exact) {
+        const auto *m = monitor(id);
+        if (!m || !was.on) continue;
+        const bool same = m->on && (!was.mode || (m->mode && same_mode(*m->mode, *was.mode))) &&
+                          (!was.scale || (m->scale && same_scale(*m->scale, *was.scale))) && num(*m, "rotation") == num(was, "rotation");
+        if (!same) {
+          if (why) *why = id + "'s mode, scale or rotation isn't as before";
+          return false;
+        }
+        if (num(was, "priority") > 0) {
+          saved.emplace_back(num(was, "priority"), id);
+          now.emplace_back(num(*m, "priority"), id);
+        }
+      }
+      std::sort(saved.begin(), saved.end());
+      std::sort(now.begin(), now.end());
+      for (std::size_t i = 0; i < saved.size(); ++i) {
+        if (saved[i].second != now[i].second) {
+          if (why) *why = "the outputs' priority order isn't as before";
+          return false;
+        }
       }
     }
     if (!topology.primary.empty()) {

@@ -195,7 +195,6 @@ namespace frametop_monitors {
           } else if (layout->complete) {
             continue;  // off now: not turned on by a composition
           }
-          if (layout->complete) node.primary = id == layout->primary;
         } else if (layout->current) {
           // Where it is now (a switch-off put it back on its desk place), and only if it's on.
           const auto p = layout->current->find(id);
@@ -203,6 +202,7 @@ namespace frametop_monitors {
           node.x = p->second.x, node.y = p->second.y;
         }
         physical.insert(id);
+        if (layout->complete) node.primary = id == layout->primary;
       } else {
         // A virtual node: at its connector's live place (one the layout doesn't name keeps where it
         // is), else by its client's name (one being made).
@@ -214,6 +214,9 @@ namespace frametop_monitors {
                    q != layout->virtual_monitors.end()) {
           node.x = q->second.x, node.y = q->second.y;
         }
+        // The whole desktop has one primary, the live one: a virtual node's stale flag never wins
+        // (the writer takes the first node flagged primary).
+        if (layout->complete) node.primary = output && *output == layout->primary;
       }
       out.push_back(std::move(node));
     }

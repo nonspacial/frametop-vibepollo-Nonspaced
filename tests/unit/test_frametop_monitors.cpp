@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <functional>
 #include <climits>
+#include <tuple>
 #include <future>
 #include <set>
 #include <thread>
@@ -75,6 +76,7 @@ namespace {
     std::function<void()> side_effect;  // runs as a write applies (the desktop moving something else too)
     bool normalise = false;  // moves the whole desktop to keep its top left at 0,0 (KWin)
     bool kde_primary = false;  // keeps the primary as KScreen does (priority 1; an off primary hands it on)
+    bool kde_priorities = false;  // renumbers priorities as libkscreen does (see apply)
 
     std::string apply(const std::vector<target_t> &targets, const inventory_t &) override {
       applied.push_back(targets);
@@ -110,6 +112,34 @@ namespace {
               }
             }
           }
+        }
+      }
+      if (kde_priorities) {
+        // As libkscreen (config.cpp's priority handling): the outputs on are ranked 1..n with no
+        // gaps, in the order of their priorities, one this write sets taking its place ahead of
+        // one that had that number; outputs off have none; priority 1 is the primary.
+        std::vector<std::tuple<int, int, std::string, monitor_t *>> ranked;
+        for (auto *list : {&now.monitors, &now.virtual_outputs}) {
+          for (auto &m : *list) {
+            if (!m.on) {
+              if (m.place.is_object()) m.place.erase("priority");
+              continue;
+            }
+            const auto t = std::find_if(targets.begin(), targets.end(), [&](const target_t &x) {
+              return x.id == m.id && x.on && x.place.contains("priority");
+            });
+            const int set = t != targets.end() ? t->place["priority"].get<int>() : 0;
+            const int had = m.place.is_object() && m.place.contains("priority") ? m.place["priority"].get<int>() : INT_MAX;
+            ranked.emplace_back(set ? set : had, set ? 0 : 1, m.id, &m);
+          }
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+          return std::tie(std::get<0>(a), std::get<1>(a), std::get<2>(a)) < std::tie(std::get<0>(b), std::get<1>(b), std::get<2>(b));
+        });
+        int rank = 0;
+        for (auto &[key, explicit_, id, m] : ranked) {
+          m->place["priority"] = ++rank;
+          m->primary = rank == 1;
         }
       }
       if (normalise) {
@@ -2385,4 +2415,91 @@ TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
   EXPECT_TRUE(platform.get("A").on);
   EXPECT_TRUE(platform.get("A").primary) << "the primary before the write, again";
   EXPECT_FALSE(platform.get("B").primary);
+}
+
+// --- the last two fixes on #19 ---
+
+TEST(FrametopVrLayoutRoute, OneNodeIsPrimaryTheLivePrimary) {
+  // A virtual node with a stale primary flag comes before B, the live primary, which the whole
+  // desktop appends: the writer takes the first node flagged primary, and that's B.
+  using remote_display_topology::node_t;
+  std::vector<node_t> nodes(2);
+  nodes[0].id = "u2", nodes[0].label = "frametop-pc-2", nodes[0].active = true, nodes[0].primary = true;  // stale
+  nodes[1].id = nodes[1].device_id = "A", nodes[1].physical = nodes[1].active = nodes[1].preexisting = true, nodes[1].primary = true;
+  vr_layout_t l;
+  l.real_monitors = l.complete = true;
+  l.monitors = {{"A", {0, 0}}, {"B", {2560, 0}}};
+  l.virtual_outputs = {{"Virtual-1", {326, -1271}}};
+  l.primary = "B";
+  const auto out = with_vr_layout(nodes, l, [](const node_t &n) -> std::optional<std::string> {
+    return n.id == "u2" ? std::optional<std::string> {"Virtual-1"} : std::nullopt;
+  });
+  const auto first = std::find_if(out.begin(), out.end(), [](const node_t &n) {
+    return n.primary;
+  });
+  ASSERT_NE(first, out.end());
+  EXPECT_EQ(first->device_id, "B") << "the writer's pick (private_display.cpp: the first node flagged primary)";
+  EXPECT_EQ(std::count_if(out.begin(), out.end(), [](const node_t &n) {
+              return n.primary;
+            }), 1);
+}
+
+TEST_F(FrametopVrLayout, ARollbackPutsThePriorityOrderBackWhole) {
+  // Saved order A, C, B, Virtual-1. The write turns B and C off (KDE renumbers: Virtual-1 is 2)
+  // and doesn't check out. Virtual-1 hasn't moved, but the rollback puts the whole order back,
+  // and checks it: A, C, B, Virtual-1 again, not Virtual-1 ahead of B.
+  platform.kde_priorities = true;
+  auto c = monitor("C", true);
+  c.place = {{"x", 5120}, {"y", 0}};
+  platform.now.monitors.push_back(c);
+  platform.get("A").place["priority"] = 1;
+  platform.get("C").place["priority"] = 2;
+  platform.get("B").place["priority"] = 3;
+  platform.get("Virtual-1").place["priority"] = 4;
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout_t l;
+  l.real_monitors = true;
+  l.monitors = {{"A", {0, 0}}};
+  l.off = {"B", "C"};
+  l.virtual_monitors["frametop-pc-2"] = {2560, 0};
+  l.clients["frametop-pc-2"] = "u2";
+  l.anchor.emplace("A", vr_point_t {0, 0});
+  platform.ignored = {"Virtual-1"};  // the readback fails on it
+  EXPECT_NE(manager.set_vr_layout(l), "");
+  const auto rank = [this](const std::string &id) {
+    return platform.get(id).place.value("priority", 0);
+  };
+  EXPECT_TRUE(platform.get("B").on && platform.get("C").on);
+  EXPECT_EQ(rank("A"), 1);
+  EXPECT_EQ(rank("C"), 2);
+  EXPECT_EQ(rank("B"), 3);
+  EXPECT_EQ(rank("Virtual-1"), 4) << "behind B, as before the write";
+}
+
+TEST(FrametopVrTopology, TheRollbackCheckSeesThePriorityOrderAndTheModeScaleRotation) {
+  inventory_t live;
+  auto a = monitor("A", true, true);
+  a.place["priority"] = 1;
+  auto b = monitor("B", true);
+  b.place["priority"] = 2;
+  live.monitors = {a, b};
+  vr_topology_t was;
+  was.outputs = {{"A", {true, {0, 0}}}, {"B", {true, {2560, 0}}}};
+  was.anchor = "A";
+  was.exact = {{"A", a}, {"B", b}};
+  EXPECT_TRUE(vr_topology_holds(was, live));
+  auto swapped = live;
+  swapped.monitors[0].place["priority"] = 2, swapped.monitors[1].place["priority"] = 1;
+  std::string why;
+  EXPECT_FALSE(vr_topology_holds(was, swapped, &why)) << "the priority order";
+  auto scaled = live;
+  scaled.monitors[1].scale = 1.25;
+  EXPECT_FALSE(vr_topology_holds(was, scaled));
+  auto turned = live;
+  turned.monitors[1].place["rotation"] = 8;
+  EXPECT_FALSE(vr_topology_holds(was, turned));
+  auto other_mode = live;
+  other_mode.monitors[1].mode = lo;
+  EXPECT_FALSE(vr_topology_holds(was, other_mode));
 }
