@@ -49,6 +49,7 @@
 
 #include "frametop_monitors_plan.h"
 #include "frametop_vr_layout.h"
+#include "frametop_vr_topology.h"
 
 #include <chrono>
 #include <cstdint>
@@ -304,16 +305,14 @@ namespace frametop_monitors {
     void publish_locked();
     /// The VR layout is in force: the flag set, a session live and not ending.
     bool vr_in_force_locked() const;
-    /// Writes vr_ while the VR layout is in force, as one transaction checked after: with
-    /// real_monitors its real monitors' places and its off list, else the real monitors a VR write
-    /// moved or turned off back as the desk layout has them; and its virtual monitors' places at
-    /// the connectors their clients have now. False (last_error_) when it didn't take.
+    /// Writes vr_'s whole topology (vr_topology_locked) while the VR layout is in force, as one
+    /// write, checked after against the whole topology; one that doesn't hold puts every output
+    /// back as it was before it (restore_locked). False (last_error_) when it didn't take.
     bool write_vr_locked();
-    /// From the layout's frame to KDE's live coordinates: its anchor's live place less its place in
-    /// the frame (else another real monitor of the frame's that's on); nullopt: none is on.
-    std::optional<vr_point_t> frame_offset_locked(const vr_layout_t &layout, const inventory_t &now) const;
-    /// What vr_ says of each monitor, in its frame: on at a place, or off (nullopt).
-    std::map<std::string, std::optional<vr_point_t>> vr_expected_locked(const inventory_t &now) const;
+    /// vr_'s whole topology on the desktop as it is (frametop_vr_topology.h), or nullopt with *why.
+    std::optional<vr_topology_t> vr_topology_locked(const inventory_t &now, std::string *why = nullptr) const;
+    /// Every output back as `before` had it, checked after; false when it isn't (logged).
+    bool restore_locked(const inventory_t &before);
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
 

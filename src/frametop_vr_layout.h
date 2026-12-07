@@ -60,6 +60,9 @@ namespace frametop_monitors {
     /// in that frame: written at the anchor's live place plus the difference (KDE may move the
     /// whole desktop to keep its top left at 0,0, which moves the anchor too).
     std::optional<std::pair<std::string, vr_point_t>> anchor;
+    /// The whole desktop (the manager's, for the composition): a real output it doesn't place is
+    /// off now, so the composition leaves it out rather than turn it on.
+    bool complete = false;
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
@@ -175,7 +178,11 @@ namespace frametop_monitors {
         const auto &id = node.device_id.empty() ? node.id : node.device_id;
         if (layout->real_monitors) {
           if (std::find(layout->off.begin(), layout->off.end(), id) != layout->off.end()) continue;
-          if (const auto p = layout->monitors.find(id); p != layout->monitors.end()) node.x = p->second.x, node.y = p->second.y;
+          if (const auto p = layout->monitors.find(id); p != layout->monitors.end()) {
+            node.x = p->second.x, node.y = p->second.y;
+          } else if (layout->complete) {
+            continue;  // off now: not turned on by a composition
+          }
         } else if (layout->current) {
           // Where it is now (a switch-off put it back on its desk place), and only if it's on.
           const auto p = layout->current->find(id);

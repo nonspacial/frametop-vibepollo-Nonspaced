@@ -784,66 +784,59 @@ namespace frametop_monitors {
     return platform_.keeps_desk_layout() && desk_.has_value() && live_ && !ending_;
   }
 
-  namespace {
-    std::optional<vr_point_t> place_of(const monitor_t &m) {
-      if (!m.place.is_object() || !m.place.contains("x") || !m.place["x"].is_number_integer() || !m.place.contains("y") ||
-          !m.place["y"].is_number_integer()) {
-        return std::nullopt;
-      }
-      return vr_point_t {m.place["x"].get<int>(), m.place["y"].get<int>()};
-    }
-  }  // namespace
-
-  std::optional<vr_point_t> manager_t::frame_offset_locked(const vr_layout_t &layout, const inventory_t &now) const {
-    // The layout's frame is anchored on a real monitor: its anchor, else (real_monitors) each real
-    // monitor it places, else each one on in the desk record (the frame Frametop placed against).
-    std::vector<std::pair<std::string, vr_point_t>> anchors;
-    if (layout.anchor) anchors.push_back(*layout.anchor);
-    if (layout.real_monitors) {
-      for (const auto &[id, p] : layout.monitors) anchors.emplace_back(id, p);
-    } else if (desk_) {
-      for (const auto &m : *desk_) {
-        if (const auto p = m.on ? place_of(m) : std::nullopt) anchors.emplace_back(m.id, *p);
-      }
-    }
-    for (const auto &[id, p] : anchors) {
-      const auto *m = find(now.monitors, id);
-      if (const auto live = m && m->on ? place_of(*m) : std::nullopt) return vr_point_t {live->x - p.x, live->y - p.y};
-    }
-    return std::nullopt;
+  std::optional<vr_topology_t> manager_t::vr_topology_locked(const inventory_t &now, std::string *why) const {
+    // The clients' outputs as they are now (a reused connector name is another client's then).
+    return vr_topology({now, desk_ ? &*desk_ : nullptr, *vr_, vr_moved_, [this](const std::string &client) -> std::optional<std::string> {
+                          const auto it = vr_->clients.find(client);
+                          return it != vr_->clients.end() && host_.client_output ? host_.client_output(it->second) : std::nullopt;
+                        }},
+                       why);
   }
 
-  std::map<std::string, std::optional<vr_point_t>> manager_t::vr_expected_locked(const inventory_t &now) const {
-    // Every monitor the layout says something about, in its frame: on there, or off (nullopt).
-    std::map<std::string, std::optional<vr_point_t>> out;
-    if (vr_->real_monitors) {
-      for (const auto &[id, p] : vr_->monitors) {
-        if (const auto *m = find(now.monitors, id); m && m->on) out[id] = p;
-      }
-      for (const auto &id : vr_->off) {
-        if (find(now.monitors, id)) out[id] = std::nullopt;
-      }
-    } else {
-      // The real monitors on their desk places (the frame is the desk layout's): those a VR write
-      // moved go back there, the others are there.
-      for (const auto &m : *desk_) {
-        const auto *live = find(now.monitors, m.id);
-        if (!live || !(live->on || vr_moved_.contains(m.id))) continue;  // (one the plan has off stays the plan's)
-        if (!m.on) {
-          if (vr_moved_.contains(m.id)) out[m.id] = std::nullopt;
-        } else if (const auto p = place_of(m)) {
-          out[m.id] = *p;
-        }
+  bool manager_t::restore_locked(const inventory_t &before) {
+    // Every output back as it was before the write: the whole topology, not only what it sent.
+    const auto now = platform_.inventory();
+    if (!now) {
+      log("couldn't read the monitors to put them back as they were before the VR layout");
+      return false;
+    }
+    vr_topology_t was;
+    for (const auto *list : {&before.monitors, &before.virtual_outputs}) {
+      for (const auto &m : *list) {
+        const auto p = m.on ? live_place(m) : std::nullopt;
+        if (m.on && !p) continue;
+        was.outputs[m.id] = {m.on, p.value_or(vr_point_t {})};
+        if (m.on && was.anchor.empty() && find(before.monitors, m.id)) was.anchor = m.id;
       }
     }
-    for (const auto &[name, p] : vr_->virtual_monitors) {
-      // The connector its client has now (a reused connector name is another client's then); one
-      // made since is placed by the composition (vr_layout_in_force), by the client's name.
-      const auto client = vr_->clients.find(name);
-      const auto output = client != vr_->clients.end() && host_.client_output ? host_.client_output(client->second) : std::nullopt;
-      if (const auto *m = output ? find(now.virtual_outputs, *output) : nullptr; m && m->on) out[*output] = p;
+    std::vector<target_t> back;
+    for (const auto &[id, o] : was.outputs) {
+      const auto *m = find(now->monitors, id);
+      if (!m) m = find(now->virtual_outputs, id);
+      if (!m) continue;
+      if (!o.on) {
+        if (m->on) back.push_back({id, false, std::nullopt, json::object()});
+        continue;
+      }
+      if (m->on && live_place(*m) == o.at) continue;
+      const auto *b = find(before.monitors, id);
+      if (!b) b = find(before.virtual_outputs, id);
+      back.push_back({id, true, m->on ? std::nullopt : b->mode, json {{"x", o.at.x}, {"y", o.at.y}}, m->on ? std::nullopt : b->scale});
     }
-    return out;
+    if (!back.empty()) {
+      if (const auto error = platform_.apply(back, *now); !error.empty()) {
+        log("couldn't put the monitors back as they were before the VR layout: " + error);
+        return false;
+      }
+    }
+    std::string why;
+    const auto after = platform_.inventory();
+    if (!after || !vr_topology_holds(was, *after, &why)) {
+      log("the monitors aren't back as they were before the VR layout: " + (after ? why : std::string {"couldn't read them"}));
+      return false;
+    }
+    log("the monitors are back as they were before the VR layout");
+    return true;
   }
 
   bool manager_t::write_vr_locked() {
@@ -854,79 +847,49 @@ namespace frametop_monitors {
       log(last_error_);
       return false;
     }
-    const auto offset = frame_offset_locked(*vr_, *now);
-    if (!offset) {
-      last_error_ = "none of the real monitors it's placed by is on";
-      log("couldn't write the VR layout: " + last_error_);
+    std::string why;
+    const auto topology = vr_topology_locked(*now, &why);
+    if (!topology) {
+      last_error_ = why;
+      log("couldn't write the VR layout: " + why);
       return false;
     }
-    const auto expected = vr_expected_locked(*now);
-    const auto monitor_of = [](const inventory_t &inv, const std::string &id) {
-      const auto *m = find(inv.monitors, id);
-      return m ? m : find(inv.virtual_outputs, id);
-    };
-    // One transaction: every place (in KDE's live coordinates: the frame moved onto its anchor's
-    // live place) and every monitor turned off, applied at once.
+    if (!topology->kept_on.empty()) log(topology->kept_on + " stays on in the VR layout: the desktop needs one display");
+    // The whole topology as one write: every output that isn't as it says.
     std::vector<target_t> targets;
-    for (const auto &[id, p] : expected) {
-      const auto *m = monitor_of(*now, id);
-      if (!p) {
+    for (const auto &[id, o] : topology->outputs) {
+      const auto *m = find(now->monitors, id);
+      if (!m) m = find(now->virtual_outputs, id);
+      if (!o.on) {
         if (m->on) targets.push_back({id, false, std::nullopt, json::object()});
         continue;
       }
-      const vr_point_t at {p->x + offset->x, p->y + offset->y};
-      if (m->on && place_of(*m) == at) continue;
+      const vr_point_t at {o.at.x + topology->offset.x, o.at.y + topology->offset.y};
+      if (m->on && live_place(*m) == at) continue;
       target_t t {id, true, std::nullopt, json {{"x", at.x}, {"y", at.y}}};
-      if (!m->on) {  // (back on its desk place, as recorded)
+      if (!m->on && desk_) {  // (back on, as the desk record has it)
         if (const auto *was = find(*desk_, id)) t.mode = was->mode, t.scale = was->scale;
       }
       targets.push_back(std::move(t));
     }
-    std::string kept;
-    keep_one_on(targets, *now, &kept);
-    if (!kept.empty()) log(kept + " stays on in the VR layout: the desktop needs one display");
     if (!targets.empty()) {
       const auto error = platform_.apply(targets, *now);
-      // Checked: the whole topology it names, in its frame (KWin may have moved the whole desktop
-      // to keep its top left at 0,0: the anchor's live place says by how much).
-      std::string why = error;
       const auto after = error.empty() ? platform_.inventory() : std::nullopt;
-      if (error.empty()) {
-        const auto moved = after ? frame_offset_locked(*vr_, *after) : std::nullopt;
-        if (!moved) why = "couldn't read the monitors after the write";
-        for (const auto &[id, p] : expected) {
-          if (!why.empty()) break;
-          const auto *m = monitor_of(*after, id);
-          const bool took = m && (p ? m->on && place_of(*m) == vr_point_t {p->x + moved->x, p->y + moved->y} : !m->on);
-          if (!took) why = id + " isn't as the VR layout has it after the write";
-        }
+      std::string failed = error;
+      if (error.empty() && (!after || !vr_topology_holds(*topology, *after, &failed))) {
+        if (!after) failed = "couldn't read the monitors after the write";
       }
-      if (!why.empty()) {
-        last_error_ = why;
-        log("the VR layout didn't take (" + why + "): the monitors go back as they were before it");
-        // The topology before the write, whatever of the write took.
-        std::vector<target_t> back;
-        for (const auto &t : targets) {
-          const auto *was = monitor_of(*now, t.id);
-          if (!was) continue;
-          if (!was->on) {
-            back.push_back({t.id, false, std::nullopt, json::object()});
-          } else if (const auto p = place_of(*was)) {
-            back.push_back({t.id, true, was->mode, json {{"x", p->x}, {"y", p->y}}, was->scale});
-          }
-        }
-        if (const auto e = back.empty() ? std::string {} : platform_.apply(back, *now); !e.empty()) {
-          log("couldn't put the monitors back as they were before it: " + e);
-        }
+      if (!failed.empty()) {
+        last_error_ = failed;
+        log("the VR layout didn't take (" + failed + "): the monitors go back as they were before it");
+        restore_locked(*now);
         return false;
       }
-      log("wrote the VR layout (" + std::to_string(targets.size()) + " monitors changed" +
-          (vr_->real_monitors ? "" : "; the real monitors keep their desk places") + ")");
+      log("wrote the VR layout (" + std::to_string(targets.size()) + " outputs changed" +
+          (vr_->real_monitors ? "" : "; the real monitors keep their places") + ")");
     }
     if (vr_->real_monitors) {
-      for (const auto &[id, p] : expected) {
-        if (find(now->monitors, id)) vr_moved_.insert(id);
-      }
+      vr_moved_.insert(topology->vr_moved.begin(), topology->vr_moved.end());
     } else {
       vr_moved_.clear();
     }
@@ -982,24 +945,30 @@ namespace frametop_monitors {
   std::optional<vr_layout_t> manager_t::vr_layout_in_force() const {
     std::lock_guard lock {mutex_};
     if (!vr_ || !vr_in_force_locked()) return std::nullopt;
-    // In KDE's live coordinates: the frame moved onto its anchor's live place, read now (KWin may
-    // have moved the whole desktop since a write), so live places and the layout's never mix.
+    // The same whole topology a write makes, from the desktop as it is now, in KDE's live
+    // coordinates: every active real output placed (the layout's, or where it is), the ones off
+    // left out, the virtual monitors at theirs (one being made, by its client's name).
     const auto now = platform_.inventory();
-    const auto offset = now ? frame_offset_locked(*vr_, *now) : std::nullopt;
-    if (!offset) return std::nullopt;  // nothing to place it by: as composed
-    auto out = *vr_;
-    for (auto *points : {&out.monitors, &out.virtual_monitors}) {
-      for (auto &[name, p] : *points) p.x += offset->x, p.y += offset->y;
-    }
-    out.anchor.reset();
-    if (!out.real_monitors) {
-      // The real monitors as they are now (their desk places, once a switch-off restored them),
-      // not as a composition's cached baseline has them.
-      out.current.emplace();
-      for (const auto &m : now->monitors) {
-        if (const auto p = m.on ? place_of(m) : std::nullopt) (*out.current)[m.id] = *p;
+    const auto topology = now ? vr_topology_locked(*now) : std::nullopt;
+    if (!topology) return std::nullopt;  // nothing to place it by: as composed
+    vr_layout_t out;
+    out.real_monitors = true;
+    out.complete = true;
+    const auto live = [&](const vr_point_t &p) {
+      return vr_point_t {p.x + topology->offset.x, p.y + topology->offset.y};
+    };
+    for (const auto &[id, o] : topology->outputs) {
+      if (const auto client = topology->clients.find(id); client != topology->clients.end()) {
+        out.virtual_monitors[client->second] = live(o.at);
+      } else if (find(now->monitors, id)) {
+        if (o.on) {
+          out.monitors[id] = live(o.at);
+        } else {
+          out.off.push_back(id);
+        }
       }
     }
+    for (const auto &[client, p] : topology->pending) out.virtual_monitors[client] = live(p);
     return out;
   }
 
