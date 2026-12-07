@@ -1,0 +1,70 @@
+# Keeps this fork's main equal to upstream's frametop/hyprland branch, plus one
+# commit that adds this file (GitHub only schedules workflows that live on the
+# default branch). Our own work lives on `nonspaced`, never on main.
+# Pushes with the FORK_SYNC_DEPLOY_KEY secret: the private half of a write deploy
+# key on this repo, because the built-in token cannot push commits that touch
+# .github/workflows.
+name: Sync main to upstream
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'nonspacial/frametop-vibepollo-Nonspaced'
+    runs-on: ubuntu-24.04
+    env:
+      UPSTREAM: Frametop/frametop-vibepollo
+      UPSTREAM_BRANCH: frametop/hyprland
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare main with upstream
+        id: state
+        run: |
+          sha=$(git ls-remote "https://github.com/$UPSTREAM.git" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          [ -n "$sha" ] || { echo "::error::Upstream branch $UPSTREAM_BRANCH not found"; exit 1; }
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.parents[0].sha')
+          echo "upstream=$sha main=$main main_parent=$parent"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          if [ "$parent" = "$sha" ]; then echo "current=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Read this workflow from main
+        if: steps.state.outputs.current != 'true'
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/fork-sync.yml?ref=main" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/fork-sync.yml"
+
+      - name: Reset main to upstream plus this workflow
+        if: steps.state.outputs.current != 'true'
+        env:
+          SHA: ${{ steps.state.outputs.sha }}
+          OLD_MAIN: ${{ steps.state.outputs.main }}
+          DEPLOY_KEY: ${{ secrets.FORK_SYNC_DEPLOY_KEY }}
+        run: |
+          git init -q repo && cd repo
+          git fetch -q --depth=1 "https://github.com/$UPSTREAM.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          mkdir -p .github/workflows
+          cp "$RUNNER_TEMP/fork-sync.yml" .github/workflows/fork-sync.yml
+          git add .github/workflows/fork-sync.yml
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898333+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore: sync main to $UPSTREAM_BRANCH ${SHA:0:8} [skip ci]"
+          key="$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$DEPLOY_KEY" > "$key" && chmod 600 "$key"
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git push --force-with-lease="main:$OLD_MAIN" \
+            "git@github.com:$GITHUB_REPOSITORY.git" HEAD:refs/heads/main
+          rm -f "$key"
+          echo "main -> $UPSTREAM_BRANCH ($SHA) + fork-sync.yml" >> "$GITHUB_STEP_SUMMARY"
