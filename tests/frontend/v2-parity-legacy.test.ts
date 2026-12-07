@@ -36,95 +36,80 @@ afterEach(() => {
   setActivePinia(undefined);
 });
 
+function mountAudioVideo(platform: string) {
+  const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' }, platform);
+  const wrapper = mount(AudioVideo, {
+    global: {
+      plugins: plugins(pinia),
+      provide: { i18n: { t: (key: string) => key } },
+      stubs: {
+        PlatformLayout: false,
+        ConfigFieldRenderer: true,
+        AdapterNameSelector: true,
+        DisplayOutputSelector: true,
+        DisplayDeviceOptions: true,
+        DisplayModesSettings: true,
+        FrameLimiterStep: true,
+      },
+    },
+  });
+  return { store, wrapper };
+}
+
 describe('legacy configuration behavior', () => {
   it('renders the Wayland HDR checkbox only for Linux and writes its real config model', async () => {
-    const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' });
-    const wrapper = mount(AudioVideo, {
-      global: {
-        plugins: plugins(pinia),
-        provide: { i18n: { t: (key: string) => key } },
-        stubs: {
-          PlatformLayout: false,
-          ConfigFieldRenderer: true,
-          AdapterNameSelector: true,
-          DisplayOutputSelector: true,
-          DisplayDeviceOptions: true,
-          DisplayModesSettings: true,
-          FrameLimiterStep: true,
-        },
-      },
-    });
-
+    const { store, wrapper } = mountAudioVideo('linux');
     const checkbox = wrapper.findAllComponents(NCheckbox).find((item) => item.text().includes('Wayland HDR compatibility'));
     expect(checkbox).toBeDefined();
     await checkbox.vm.$emit('update:checked', true);
     expect(store.config.wayland_hdr_compatibility).toBe(true);
     await wrapper.unmount();
 
-    const { store: windowsStore, pinia: windowsPinia } = setupConfig({ virtual_display_mode: 'per_client' }, 'windows');
-    const windows = mount(AudioVideo, {
-      global: {
-        plugins: plugins(windowsPinia),
-        provide: { i18n: { t: (key: string) => key } },
-        stubs: {
-          PlatformLayout: false,
-          ConfigFieldRenderer: true,
-          AdapterNameSelector: true,
-          DisplayOutputSelector: true,
-          DisplayDeviceOptions: true,
-          DisplayModesSettings: true,
-          FrameLimiterStep: true,
-        },
-      },
-    });
+    const { store: windowsStore, wrapper: windows } = mountAudioVideo('windows');
     expect(windows.findAllComponents(NCheckbox).some((item) => item.text().includes('Wayland HDR compatibility'))).toBe(false);
     expect(windowsStore.config.wayland_hdr_compatibility).toBe(false);
     await windows.unmount();
   });
 
-  it('renders the Remote Monitor options on Windows and Linux and writes their real config models', async () => {
+  it('renders the Remote Monitor options on Windows and Linux and saves them to the config API', async () => {
     const labels: Record<string, string> = {
       remote_monitor_mute_audio: 'Mute audio on Remote Monitor',
       remote_monitor_disconnect_on_stream_end: 'Disconnect when the Remote Monitor stream ends',
       remote_monitor_disconnect_on_client_disconnect: 'Disconnect with the client',
       remote_monitor_terminate_on_first_request: 'Terminate on the first request',
     };
-    const mountFor = (platform: string) => {
-      const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' }, platform);
-      const wrapper = mount(AudioVideo, {
-        global: {
-          plugins: plugins(pinia),
-          provide: { i18n: { t: (key: string) => key } },
-          stubs: {
-            PlatformLayout: false,
-            ConfigFieldRenderer: true,
-            AdapterNameSelector: true,
-            DisplayOutputSelector: true,
-            DisplayDeviceOptions: true,
-            DisplayModesSettings: true,
-            FrameLimiterStep: true,
-          },
-        },
-      });
-      return { store, wrapper };
-    };
+    const post = vi.spyOn(http, 'post').mockResolvedValue({ status: 200, data: {} } as never);
+    const patch = vi.spyOn(http, 'patch').mockResolvedValue({ status: 200, data: {} } as never);
 
     for (const platform of ['linux', 'windows']) {
-      const { store, wrapper } = mountFor(platform);
-      expect(wrapper.text()).toContain('Remote Monitor options');
+      post.mockClear();
+      patch.mockClear();
+      const { store, wrapper } = mountAudioVideo(platform);
+      expect(wrapper.text(), `${platform}: options block`).toContain('Remote Monitor options');
       const checkboxes = wrapper.findAllComponents(NCheckbox);
       for (const [key, label] of Object.entries(labels)) {
         const checkbox = checkboxes.find((item) => item.text().includes(label));
-        expect(checkbox, `${platform}: ${key}`).toBeDefined();
-        expect(store.config[key]).toBe(false);
-        await checkbox!.vm.$emit('update:checked', true);
-        expect(store.config[key], `${platform}: ${key}`).toBe(true);
+        expect(checkbox, `${platform}: ${key} checkbox`).toBeDefined();
+        expect(store.config[key], `${platform}: ${key} default`).toBe(false);
+        await checkbox.vm.$emit('update:checked', true);
+        expect(store.config[key], `${platform}: ${key} after ticking`).toBe(true);
+      }
+
+      expect(await store.save(), `${platform}: save result`).toBe(true);
+      const sent = Object.assign(
+        {},
+        ...patch.mock.calls.map((call) => call[1] as Record<string, unknown>),
+        ...post.mock.calls.map((call) => call[1] as Record<string, unknown>),
+      );
+      expect(post.mock.calls.every((call) => call[0] === '/api/config'), `${platform}: save endpoint`).toBe(true);
+      for (const key of Object.keys(labels)) {
+        expect(sent[key], `${platform}: ${key} in save payload`).toBe(true);
       }
       await wrapper.unmount();
     }
 
-    const { wrapper: macos } = mountFor('macos');
-    expect(macos.text()).not.toContain('Remote Monitor options');
+    const { wrapper: macos } = mountAudioVideo('macos');
+    expect(macos.text(), 'macos: options block').not.toContain('Remote Monitor options');
     await macos.unmount();
   });
 
