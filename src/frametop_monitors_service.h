@@ -7,6 +7,7 @@
 
 #include "src/frametop_monitors.h"
 
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -32,6 +33,14 @@ namespace frametop_monitors::service {
   /// A Remote Monitor stream's hold, for a client Frametop paired (is_frametop_client) where this
   /// owns the desk layout (KDE Plasma); nullptr for any other, so stock Resume is as it was.
   std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name);
+
+  /// How nvhttp removes the virtual monitors Frametop's clients keep: each one while
+  /// `still_wanted()` holds under the stream lifecycle gate; true when none is left.
+  using virtual_monitor_remover_fn = std::function<bool(const std::function<bool()> &still_wanted)>;
+  void set_virtual_monitor_remover(virtual_monitor_remover_fn remove);
+
+  /// A stream holding the plan ends (its teardown, before its hold goes): manager_t::stream_ends.
+  void stream_ends(manager_t::end_e how);
 
   /// A client's "Disconnect Monitor" was done: Frametop's (is_frametop_client) puts the desk
   /// layout back now if none of its streams is left (manager_t::let_go).

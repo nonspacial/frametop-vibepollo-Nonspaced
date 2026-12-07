@@ -6,13 +6,13 @@
 
 #include "src/config.h"
 #include "src/logging.h"
-#include "src/nvhttp.h"
 #include "src/state_storage.h"
 
 #include <boost/property_tree/ptree.hpp>  // state_storage overloads on it
 
 #include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 
 namespace frametop_monitors::service {
@@ -21,18 +21,21 @@ namespace frametop_monitors::service {
 
     class file_store_t final: public store_t {
     public:
-      std::optional<nlohmann::json> load() override {
+      bool keeps_desk_layout = false;  // the platform's: only then may the file hold a desk layout
+
+      loaded_t load() override {
         nlohmann::json tree;
         const auto result = statefile::load_json(path(), tree);
-        if (result == statefile::json_load_result_e::loaded && tree.is_object()) return tree;
-        if (result != statefile::json_load_result_e::missing) {
+        if (result == statefile::json_load_result_e::loaded && tree.is_object()) return {tree};
+        if (result == statefile::json_load_result_e::missing) return {};
+        std::error_code ec;
+        if (keeps_desk_layout) {
           // The next save writes over it: keep a copy (a desk layout in it is put back by hand).
-          std::error_code ec;
           std::filesystem::copy_file(path(), path() + ".unreadable", std::filesystem::copy_options::overwrite_existing, ec);
-          BOOST_LOG(warning) << "Frametop monitors: couldn't read " << path() << (ec ? "" : " (kept as .unreadable)")
-                             << ": started without a saved plan or desk layout";
         }
-        return std::nullopt;
+        BOOST_LOG(warning) << "Frametop monitors: couldn't read " << path() << (keeps_desk_layout && !ec ? " (kept as .unreadable)" : "")
+                           << ": started without a saved plan" << (keeps_desk_layout ? " or desk layout" : "");
+        return {std::nullopt, true};
       }
 
       bool save(const nlohmann::json &state) override {
@@ -66,6 +69,10 @@ namespace frametop_monitors::service {
       BOOST_LOG(info) << "Frametop monitors: " << line;
     }
 
+    // How Frametop's virtual monitors are removed (nvhttp's, set before its listeners start).
+    std::mutex remover_mutex;
+    virtual_monitor_remover_fn remover;
+
     struct service_t {
       std::unique_ptr<platform_t> platform;
       file_store_t store;
@@ -78,15 +85,20 @@ namespace frametop_monitors::service {
         auto *s = new service_t;
         s->platform = platf::make_frametop_monitors();
         if (s->platform) {
-          // Frametop's retained virtual monitors go with its session. Only while none of its
-          // streams holds (checked again under the stream lifecycle gate): a stream that came
-          // since keeps them. Inside hold() its launch holds that gate already.
-          auto release = [s](bool in_hold) {
-            return nvhttp::release_frametop_monitors(in_hold, [s, in_hold] {
-              return in_hold || s->manager->holders() == 0;
+          s->store.keeps_desk_layout = s->platform->keeps_desk_layout();
+          // Frametop's kept virtual monitors go with its session: only while none of its streams
+          // holds (checked again by the remover under the stream lifecycle gate).
+          auto remove = [s] {
+            virtual_monitor_remover_fn remove_now;
+            {
+              std::lock_guard lock {remover_mutex};
+              remove_now = remover;
+            }
+            return !remove_now || remove_now([s] {
+              return s->manager->holders() == 0;
             });
           };
-          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, release);
+          s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, remove);
         }
         return s;
       }();
@@ -121,6 +133,15 @@ namespace frametop_monitors::service {
     auto *manager = instance()->manager.get();
     if (!manager || !manager->keeps_desk_layout() || !is_frametop_client(client_name)) return nullptr;
     return manager->hold();
+  }
+
+  void set_virtual_monitor_remover(virtual_monitor_remover_fn remove) {
+    std::lock_guard lock {remover_mutex};
+    remover = std::move(remove);
+  }
+
+  void stream_ends(manager_t::end_e how) {
+    if (auto *manager = instance()->manager.get()) manager->stream_ends(how);
   }
 
   void disconnected_monitor(const std::string &client_name) {

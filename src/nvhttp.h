@@ -97,10 +97,6 @@ namespace nvhttp {
   // After a host-owned display (Frametop windows' own) is released: the virtual display cleanup
   // and display revert that streams ending while it was held deferred.
   void cleanup_after_owned_display_release();
-  // Frametop's session ended (frametop_monitors): releases the Remote Monitors its clients
-  // (frametop_monitors::is_frametop_client) retain, while `still_wanted` holds under the stream
-  // lifecycle gate. True when none is left. `lifecycle_lock_held`: the caller is in /launch.
-  bool release_frametop_monitors(bool lifecycle_lock_held, const std::function<bool()> &still_wanted);
   // Conservative ownership observation for automatic display recovery. Call
   // under stream_lifecycle_mutex() so a fresh remote-role launch cannot enter
   // between this check and a guarded display mutation.

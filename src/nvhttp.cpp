@@ -5299,7 +5299,8 @@ namespace nvhttp {
         if (launch_session->role == remote_session::role_e::monitor) {
           // A Frametop client's virtual monitor holds the monitor plan too (KDE Plasma), before
           // the monitor is made: its connect records the desk layout first, and the plan's grace
-          // after its last stream puts that back and releases the virtual monitors.
+          // after its last stream (none, if it ended cleanly) puts that back and removes the
+          // virtual monitors.
           launch_session->frametop_monitors_hold = frametop_monitors::service::hold_virtual_monitor(request_client_identity.name);
 #ifdef __linux__
           if (!monitor_profile || !monitor_profile->target) launch_session->display_power_guard = platf::display_power::acquire();
@@ -7313,8 +7314,54 @@ launch_session->exact_target_hold.reset();
     conf_intern.servercert = cert;
   }
 
+  namespace {
+    // A Frametop session ended (frametop_monitors): the Remote Monitors its clients keep go,
+    // while `still_wanted` holds under the stream lifecycle gate (no Frametop stream came back).
+    // Stock clients keep theirs for Resume. True when none is left.
+    bool remove_frametop_virtual_monitors(const std::function<bool()> &still_wanted) {
+      host_stream_control::activity_guard_t activity;
+      if (!activity) return false;
+      std::vector<remote_role_owner_t> monitors;
+      {
+        std::lock_guard lock {remote_role_owners_mutex};
+        for (const auto &[_, owner] : remote_role_owners) {
+          if (owner.role == remote_session::role_e::monitor) monitors.push_back(owner);
+        }
+      }
+      std::vector<std::pair<std::string, std::string>> paired;
+      {
+        std::lock_guard lock {client_mutex};
+        for (const auto &named : client_root.named_devices) {
+          if (named) paired.emplace_back(named->uuid, named->name);
+        }
+      }
+      std::erase_if(monitors, [&](const remote_role_owner_t &owner) {
+        return !frametop_monitors::is_frametop_owner(owner.client_uuid, paired);
+      });
+      if (monitors.empty()) return true;
+      std::unique_lock lifecycle_lock {stream_lifecycle_mutex()};
+      if (still_wanted && !still_wanted()) return true;  // a Frametop stream came back meanwhile
+      bool all = true;
+      for (const auto &owner : monitors) {
+        // As disconnect_client: only the generation seen, never a newer launch's.
+        if (remote_owner_generation(owner.client_uuid, remote_session::role_e::monitor) != owner.generation) continue;
+        if (remote_session::release_monitor(owner.client_uuid, owner.generation, "Frametop's session ended")) {
+          forget_remote_owner(owner.client_uuid, remote_session::role_e::monitor, owner.generation);
+        } else {
+          all = false;
+        }
+      }
+  #if defined(_WIN32) || defined(__linux__)
+      cleanup_virtual_display_if_idle_locked();
+  #endif
+      return all;
+    }
+  }  // namespace
+
   void start() {
     platf::set_thread_name("nvhttp");
+    // Before the listeners: a Frametop session's end removes its virtual monitors through this.
+    frametop_monitors::service::set_virtual_monitor_remover(remove_frametop_virtual_monitors);
 #if defined(_WIN32) || defined(__linux__)
     // The listeners below can accept /launch as soon as they are started.
     // Install the concrete coordinator callbacks before exposing that route.
@@ -8193,44 +8240,5 @@ launch_session->exact_target_hold.reset();
 #if defined(_WIN32) || defined(__linux__)
     cleanup_virtual_display_if_idle();
 #endif
-  }
-
-  bool release_frametop_monitors(const bool lifecycle_lock_held, const std::function<bool()> &still_wanted) {
-    host_stream_control::activity_guard_t activity;
-    if (!activity) return false;
-    std::vector<remote_role_owner_t> monitors;
-    {
-      std::lock_guard lock {remote_role_owners_mutex};
-      for (const auto &[_, owner] : remote_role_owners) {
-        if (owner.role == remote_session::role_e::monitor) monitors.push_back(owner);
-      }
-    }
-    {
-      // Frametop's clients by their paired name; stock clients keep their monitors for Resume.
-      std::lock_guard lock {client_mutex};
-      std::erase_if(monitors, [](const remote_role_owner_t &owner) {
-        return std::none_of(client_root.named_devices.begin(), client_root.named_devices.end(), [&](const auto &named) {
-          return named && named->uuid == owner.client_uuid && frametop_monitors::is_frametop_client(named->name);
-        });
-      });
-    }
-    if (monitors.empty()) return true;
-    std::unique_lock<std::mutex> lifecycle_lock(stream_lifecycle_mutex(), std::defer_lock);
-    if (!lifecycle_lock_held) lifecycle_lock.lock();
-    if (still_wanted && !still_wanted()) return true;  // a Frametop stream came back meanwhile
-    bool all = true;
-    for (const auto &owner : monitors) {
-      // As disconnect_client: only the generation seen, never a newer launch's.
-      if (remote_owner_generation(owner.client_uuid, remote_session::role_e::monitor) != owner.generation) continue;
-      if (remote_session::release_monitor(owner.client_uuid, owner.generation, "Frametop's session ended")) {
-        forget_remote_owner(owner.client_uuid, remote_session::role_e::monitor, owner.generation);
-      } else {
-        all = false;
-      }
-    }
-#if defined(_WIN32) || defined(__linux__)
-    cleanup_virtual_display_if_idle_locked();
-#endif
-    return all;
   }
 }  // namespace nvhttp

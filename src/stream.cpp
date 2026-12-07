@@ -49,6 +49,7 @@ extern "C" {
 #include "frametop_hostin.h"
 #include "frametop_hostin_policy.h"
 #include "frametop_mic.h"
+#include "frametop_monitors_service.h"
 #include "globals.h"
 #include "hardware_metrics_session.h"
 #include "host_stats.h"
@@ -675,6 +676,8 @@ namespace stream {
     bool input_only {};
     bool audio_disabled {};
     std::atomic_bool client_disconnected {false};
+    // Frametop: no answer to pings (not a disconnect the client sent): its monitors wait the grace.
+    std::atomic_bool transport_lost {false};
 
     safe::mail_t mail;
 
@@ -2204,6 +2207,7 @@ namespace stream {
               }
             }
             session->client_disconnected.store(true, std::memory_order_release);
+            session->transport_lost.store(true, std::memory_order_release);
             session::stop(*session);
           }
 
@@ -4276,6 +4280,13 @@ namespace stream {
       }
 
       session.display_power_guard.reset();
+      if (session.frametop_monitors_hold) {
+        // A clean end (headset off, logout, the host's) puts the desk layout back at once if
+        // it's Frametop's last stream; a lost one waits the grace for a resume.
+        frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ?
+                                                  frametop_monitors::manager_t::end_e::lost :
+                                                  frametop_monitors::manager_t::end_e::clean);
+      }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;
 
