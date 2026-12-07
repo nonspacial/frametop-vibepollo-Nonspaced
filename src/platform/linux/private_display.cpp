@@ -6,6 +6,7 @@
 #include "private_display.h"
 #include "session_backend.h"
 #include "private_display_capacity.h"
+#include "private_display_layout_policy.h"
 #include "display_restore_capture.h"
 
 #include "display_helper_process.h"
@@ -2081,6 +2082,11 @@ namespace platf::linux_private_display {
     if (nodes.empty()) {
       return revert();
     }
+    if (const auto unscaled = layout_policy::client_composed_without_scale(nodes)) {
+      BOOST_LOG(warning) << "Linux Remote Monitor: client '" << *unscaled
+                         << "' was laid out before its scale was known; the layout is retried rather than applied with a gap.";
+      return false;
+    }
 
     auto configuration = query_configuration();
     if (!configuration) {
@@ -2231,14 +2237,8 @@ namespace platf::linux_private_display {
         activate_arguments.push_back(prefix + "mode." + entry.mode_id);
         activate_arguments.push_back(prefix + "vrrpolicy.always");
         // The coordinator composed this output's logical footprint at
-        // node.scale; applying any other scale would open a gap or overlap.
-        if (entry.node.scale) {
-          entry.scale = *entry.node.scale;
-        } else {
-          entry.scale = owned_client_scale(manager, entry.identity, find_output(*configuration, entry.name), entry.node.configured_mode);
-          BOOST_LOG(warning) << "Linux Remote Monitor: " << entry.name << " was laid out without a known scale; "
-                             << "applying " << entry.scale << " may leave a gap beside it.";
-        }
+        // node.scale (checked above); any other scale would open a gap or overlap.
+        entry.scale = *entry.node.scale;
         activate_arguments.push_back(prefix + "scale." + std::to_string(entry.scale));
         if (const auto *output = find_output(*configuration, entry.name); output_hdr_capable(output, entry.name)) {
           if (linux_hdr::requires_hdr_rearm(

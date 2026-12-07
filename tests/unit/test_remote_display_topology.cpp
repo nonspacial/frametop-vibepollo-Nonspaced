@@ -9,6 +9,7 @@
 #include "src/remote_display_topology.h"
 #include "src/platform/linux/private_display_resume_policy.h"
 #include "src/platform/linux/private_display_capacity.h"
+#include "src/platform/linux/private_display_layout_policy.h"
 #include "src/platform/linux/private_display_cleanup_policy.h"
 
 namespace {
@@ -382,6 +383,37 @@ TEST(RemoteDisplayTopology, UnreadableScaleKeepsTheLastComposedScale) {
   ASSERT_TRUE(two->scale);
   EXPECT_DOUBLE_EQ(*two->scale, 1.7);
   EXPECT_EQ(two->x, one->x + 2259);
+}
+
+TEST(RemoteDisplayTopology, LinuxWriterRefusesAClientComposedWithoutItsScale) {
+  using platf::linux_private_display::layout_policy::client_composed_without_scale;
+  remote_display_topology::node_t physical {.id = "physical-one", .physical = true, .active = true};
+  remote_display_topology::node_t shared {.id = "game", .preexisting = true, .active = true};
+  remote_display_topology::node_t scaled {.id = "one", .active = true};
+  scaled.scale = 1.7;
+  remote_display_topology::node_t unscaled {.id = "two", .active = true};
+
+  EXPECT_EQ(client_composed_without_scale({physical, shared, scaled}), std::nullopt);
+  EXPECT_EQ(client_composed_without_scale({physical, scaled, unscaled}), std::optional<std::string> {"two"});
+
+  // The first activation's scale read misses the new client: the composition
+  // the writer receives places it at pixel size, so the writer must refuse it.
+  scaled_desktop_t desktop;
+  desktop.coordinator.set_runtime_callbacks({
+    .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+    .resolve_layout_scales = [](const auto &) { return std::unordered_map<std::string, double> {}; },
+    .apply_composed_topology = [&desktop](const auto &nodes) {
+      desktop.composed = nodes;
+      return !client_composed_without_scale(nodes);
+    },
+    .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+      return std::optional<std::string> {uuid};
+    },
+  });
+  const auto refused = desktop.coordinator.activate_or_resume("one", "One", {3840, 2160, 90}, 1);
+  EXPECT_TRUE(refused.accepted);
+  EXPECT_FALSE(refused.ready);
+  EXPECT_TRUE(refused.retryable);
 }
 
 TEST(RemoteDisplayTopology, ScaleLeavesPhysicalNodesAndUnscaledPlatformsUnchanged) {
