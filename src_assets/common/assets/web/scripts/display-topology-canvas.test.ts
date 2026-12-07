@@ -46,3 +46,20 @@ test('canvas sizes come from the layout size, not the native mode', () => {
   assert.equal(scaled.left + scaled.width, next.left);
   assert.ok(Math.abs(scaled.width - 2259 / 18) <= 1);
 });
+
+test('a display at 250% keeps its 16 px canvas height', () => {
+  // 1280x720 at 250% covers 512x288 desktop units.
+  const upper = rect(0, 0, 512, 288);
+  const lower = rect(0, 288, 512, 288);
+  assert.equal(upper.height, 16);
+  assert.equal(upper.top + upper.height, lower.top);
+});
+
+test('a display button adds no padding or border to its canvas rectangle', () => {
+  const style = component.split('<style')[1]!;
+  const rule = style.match(/\.topology-node \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(rule, /box-sizing:border-box/);
+  assert.match(rule, /padding:0[;\s]/);
+  assert.match(rule, /border:0[;\s]/);
+  assert.doesNotMatch(rule, /min-(width|height)/);
+});
