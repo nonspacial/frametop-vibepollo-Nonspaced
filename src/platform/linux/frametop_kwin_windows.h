@@ -157,7 +157,8 @@ namespace frametop_kwin_windows {
   /// `from` says to its `to`, then reports to `destination`'s /Focus Result (as managed focus).
   /// A window is a managed normal window, dialog or utility on an output. Its place is its frame
   /// geometry from its output's top left. A maximised, full-screen or tiled window is sent to the
-  /// output (KWin fits it there); any other is given its geometry on it.
+  /// output (KWin fits it there, and carries its transients along: so only when each of those goes
+  /// back too); any other is given its geometry on it, which moves it alone.
   inline std::string script(const std::optional<std::vector<window_move_t>> &moves, const std::string &destination) {
     nlohmann::json request = nlohmann::json::object();
     if (moves) {
@@ -179,20 +180,36 @@ if(!request.moves){
 }else{
   var outputs={},screens=workspace.screens||[];
   for(var s=0;s<screens.length;s++)outputs[String(screens[s].name)]=screens[s];
+  function find(id){for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&String(windows[k].internalId)===id)return windows[k];}return null;}
+  function under(t,w){for(var p=t.transientFor,d=0;p&&d<32;p=p.transientFor,d++){if(p===w)return true;}return false;}
+  // 1. Each move checked against the windows as they are, before any is moved: still where KWin
+  // left it, its output there, and able to go (a fitted one across screens only: KWin keeps a
+  // full-screen window from moving within its own).
+  var ready=[];
   for(var j=0;j<request.moves.length;j++){
-    var m=request.moves[j],w=null;
-    for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&String(windows[k].internalId)===m.id){w=windows[k];break;}}
-    var out=outputs.hasOwnProperty(m.to.output)?outputs[m.to.output]:null;
-    if(!w||!out||!w.moveable||!w.moveableAcrossScreens||!near(place(w),m.from)){result.skipped.push(m.id);continue;}
-    var o=out.geometry,want={x:o.x+m.to.x,y:o.y+m.to.y,width:m.to.width,height:m.to.height};
-    try{
-      if(fitted(w)){workspace.sendClientToScreen(w,out);}
-      else{var g=w.frameGeometry;g.x=want.x;g.y=want.y;g.width=want.width;g.height=want.height;w.frameGeometry=g;
-        if(!near(place(w),m.to))w.frameGeometry=want;}
-    }catch(e){}
-    var there=fitted(w)?String(w.output.name)===m.to.output:near(place(w),m.to);
-    (there?result.moved:result.skipped).push(m.id);
+    var m=request.moves[j],w=find(m.id),out=w&&outputs.hasOwnProperty(m.to.output)?outputs[m.to.output]:null;
+    if(w&&out&&w.moveableAcrossScreens&&(fitted(w)||w.moveable)&&near(place(w),m.from))ready.push({m:m,w:w,out:out});
+    else result.skipped.push(m.id);
   }
+  function going(t){for(var r=0;r<ready.length;r++){if(ready[r].w===t)return true;}return false;}
+  // 2. KWin carries a fitted window's transients along to its output: it goes only when each of
+  // them goes back too (one its user moved stays where they put it).
+  var sent=[],placed=[];
+  for(var r=0;r<ready.length;r++){
+    var e=ready[r],alone=true;
+    if(!fitted(e.w)){placed.push(e);continue;}
+    for(var k=0;k<windows.length;k++){if(eligible(windows[k])&&under(windows[k],e.w)&&!going(windows[k])){alone=false;break;}}
+    if(alone)sent.push(e);else result.skipped.push(e.m.id);
+  }
+  // 3. The fitted ones first, then each other one given its geometry (its own move only).
+  for(var a=0;a<sent.length;a++){try{workspace.sendClientToScreen(sent[a].w,sent[a].out);}catch(x){}}
+  for(var b=0;b<placed.length;b++){
+    var pm=placed[b].m,pw=placed[b].w,o=placed[b].out.geometry,want={x:o.x+pm.to.x,y:o.y+pm.to.y,width:pm.to.width,height:pm.to.height};
+    try{var g=pw.frameGeometry;g.x=want.x;g.y=want.y;g.width=want.width;g.height=want.height;pw.frameGeometry=g;
+      if(!near(place(pw),pm.to))pw.frameGeometry=want;}catch(x){}
+  }
+  for(var c=0;c<sent.length;c++)(String(sent[c].w.output.name)===sent[c].m.to.output?result.moved:result.skipped).push(sent[c].m.id);
+  for(var d=0;d<placed.length;d++)(near(place(placed[d].w),placed[d].m.to)?result.moved:result.skipped).push(placed[d].m.id);
 }
 callDBus()JS" + nlohmann::json(destination).dump(-1, ' ', true) + ",'/Focus','dev.vibepollo.Focus','Result',JSON.stringify(result));";
   }

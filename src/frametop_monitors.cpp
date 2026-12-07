@@ -326,19 +326,26 @@ namespace frametop_monitors {
   }
 
   void manager_t::shut_down() {
-    std::lock_guard lock {mutex_};
-    load_locked();
-    ++generation_;  // no grace, recheck or end after this
-    // The desk layout goes back; its record stays for the next start() unless no session
-    // left a virtual monitor behind (its end hadn't confirmed them gone).
-    const bool ended = !live_ && !ending_;
-    live_ = false;
-    if (desk_) {
-      windows_check_locked();
-      if (write_desk_locked(ended ? desk_write_e::end : desk_write_e::keep_record)) return_windows_locked();
-    } else {
-      restore_all_locked();
+    window_return_t windows;
+    decltype(clock_) clock;
+    decltype(pause_) pause;
+    {
+      std::lock_guard lock {mutex_};
+      load_locked();
+      ++generation_;  // no grace, recheck or end after this
+      // The desk layout goes back; its record stays for the next start() unless no session
+      // left a virtual monitor behind (its end hadn't confirmed them gone).
+      const bool ended = !live_ && !ending_;
+      live_ = false;
+      if (desk_) {
+        windows_check_locked();
+        if (write_desk_locked(ended ? desk_write_e::end : desk_write_e::keep_record)) windows = std::exchange(windows_, {});
+      } else {
+        restore_all_locked();
+      }
+      clock = clock_, pause = pause_;
     }
+    return_windows(std::move(windows), clock, pause);
   }
 
   void manager_t::stream_ends(end_e how) {
@@ -501,24 +508,33 @@ namespace frametop_monitors {
       }
       ending_->step = step_e::write;
     }
-    std::lock_guard lock {mutex_};
-    if (!current() || !ending_) return;
-    // 4 and 5: the recorded layout, never one read back; each entry put back goes, and the
-    // flag with the last. Without a record (the store unreadable): what the plan changed.
-    if (desk_ ? !write_desk_locked(desk_write_e::end) : !restore_all_locked()) {
-      return retry_locked("the desk layout couldn't be written: " + last_error_);
+    window_return_t windows;
+    decltype(clock_) clock;
+    decltype(pause_) pause;
+    {
+      std::lock_guard lock {mutex_};
+      if (!current() || !ending_) return;
+      // 4 and 5: the recorded layout, never one read back; each entry put back goes, and the
+      // flag with the last. Without a record (the store unreadable): what the plan changed.
+      if (desk_ ? !write_desk_locked(desk_write_e::end) : !restore_all_locked()) {
+        return retry_locked("the desk layout couldn't be written: " + last_error_);
+      }
+      ending_.reset();
+      ending_why_.clear();
+      vr_written_ = false;
+      vr_moved_.clear();  // the desk layout is back: nothing a VR write moved is left
+      if (vr_ && vr_->for_session) vr_.reset();  // one that came since waits for the next connect (pending_ttl)
+      publish_locked();
+      if (desk_unknown_) {
+        desk_unknown_ = false;  // the session it kept from recording is over
+        save_locked();
+      }
+      windows = std::exchange(windows_, {});
+      clock = clock_, pause = pause_;
     }
-    return_windows_locked();
-    ending_.reset();
-    ending_why_.clear();
-    vr_written_ = false;
-    vr_moved_.clear();  // the desk layout is back: nothing a VR write moved is left
-    if (vr_ && vr_->for_session) vr_.reset();  // one that came since waits for the next connect (pending_ttl)
-    publish_locked();
-    if (desk_unknown_) {
-      desk_unknown_ = false;  // the session it kept from recording is over
-      save_locked();
-    }
+    // The end is done; the windows go home without the lock, so a wait on KScreen holds up
+    // neither the state nor the next connect.
+    return_windows(std::move(windows), clock, pause);
   }
 
   bool manager_t::record_desk_locked() {
@@ -1095,17 +1111,29 @@ namespace frametop_monitors {
     }
   }
 
-  void manager_t::return_windows_locked() {
-    if (windows_.empty()) return;
+  void manager_t::return_windows(window_return_t record, std::function<std::chrono::steady_clock::time_point()> clock,
+                                 std::function<void(std::chrono::milliseconds)> pause) {
+    if (record.empty()) return;
     // KScreen may not answer for a while after the write: the windows go once it has their
-    // monitors on (one that isn't there keeps its windows where they are).
-    const auto homes = windows_.homes();
-    const auto now = read_settled_locked([&](const inventory_t &inv) {
+    // monitors on (one that isn't there keeps its windows where they are), or once settle_time
+    // has passed on the clock, each query counted (one can take the broker's 5 s).
+    const auto homes = record.homes();
+    const auto settled = [&](const inventory_t &inv) {
       return std::all_of(homes.begin(), homes.end(), [&](const std::string &id) {
         const auto *m = find(inv.monitors, id);
         return !m || m->on;
       });
-    });
+    };
+    const auto deadline = clock() + settle_time;
+    std::optional<inventory_t> now;
+    for (std::int64_t i = 0; i < settle_time / settle_step && clock() < deadline; ++i) {
+      if (i) pause(settle_step);
+      if (clock() >= deadline) break;
+      if (auto read = platform_.inventory()) {
+        now = std::move(read);
+        if (settled(*now)) break;
+      }
+    }
     // KScreen not answering all that while: every home is tried, and KWin's script skips a window
     // whose output isn't there.
     const auto on = now ? outputs_on(*now) : homes;
@@ -1115,10 +1143,9 @@ namespace frametop_monitors {
     const auto windows = platform_.windows();
     if (!windows) {
       log("couldn't read the windows: the ones KWin moved off their monitors stay where they are");
-      windows_.clear();
       return;
     }
-    const auto moves = windows_.returns(*windows, on);
+    const auto moves = record.returns(*windows, on, now ? std::optional {outputs_on(*now)} : std::nullopt);
     if (moves.empty()) return;
     if (const auto error = platform_.move_windows(moves); !error.empty()) {
       log("couldn't put the windows back on their monitors: " + error);

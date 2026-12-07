@@ -350,8 +350,12 @@ namespace frametop_monitors {
     /// A session's end begins: a recorded window its user moved since the last write is let go.
     /// From here the end's own steps move them (the virtual monitors released, the desk written).
     void windows_check_locked();
-    /// The desk layout is back: once KScreen has their monitors on, the recorded windows go home.
-    void return_windows_locked();
+    /// The desk layout is back: once KScreen has their monitors on, the windows in `record` go home.
+    /// Called without the lock (the record taken out under it): KScreen may not answer for a while,
+    /// so the wait has a deadline on the clock that counts each query, then KWin's own check of the
+    /// output decides.
+    void return_windows(window_return_t record, std::function<std::chrono::steady_clock::time_point()> clock,
+                        std::function<void(std::chrono::milliseconds)> pause);
 
     platform_t &platform_;
     store_t &store_;

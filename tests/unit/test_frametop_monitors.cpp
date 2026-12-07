@@ -56,7 +56,10 @@ namespace {
 
     std::function<void()> while_reading;  // runs inside the next read (the manager's lock held)
 
+    std::function<void()> each_read;  // runs inside every read (KScreen's query taking its time)
+
     std::optional<inventory_t> inventory() override {
+      if (each_read) each_read();
       if (auto run = std::exchange(while_reading, nullptr)) run();
       if (!readable) return std::nullopt;
       if (slow_reads > 0) {  // (KScreen's query timing out while KWin turns an output off)
@@ -2872,6 +2875,56 @@ TEST_F(FrametopWindowReturn, AShutdownPutsThemBackWithTheDeskLayout) {
   manager.shut_down();
   ASSERT_TRUE(desk_is_back());
   EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+}
+
+TEST_F(FrametopWindowReturn, AWindowMovedByHandWhileTheEndWaitsForTheCleanupIsLeft) {
+  // Sol S1: the end's check ran before its release; the user moves the window while the host's
+  // display cleanup runs, and the return mustn't take that place for KWin's.
+  virtual_monitor("Virtual-1");
+  while_waiting = [this] {
+    platform.window("w1") = win("w1", "A", 500, 500);
+  };
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "A", 500, 500)));
+}
+
+TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) {
+  // Sol S4: each KScreen query takes 5 s and answers nothing. The wait for the monitors to settle
+  // has a deadline on the clock, counting each query; the manager isn't held for it.
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  manager.set_clock([this] {
+    return clock;
+  });
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  int reads = 0;
+  bool held = false;
+  std::future<int> other;  // (outlives the read: with the lock held, it ends once the lock goes)
+  platform.side_effect = [&] {  // the desk write: KScreen stops answering
+    platform.slow_reads = 1000;
+    platform.each_read = [&] {
+      ++reads;
+      clock += std::chrono::seconds {5};
+      if (reads == 1) {
+        other = std::async(std::launch::async, [&] {
+          return manager.holders();
+        });
+        held = other.wait_for(std::chrono::milliseconds {500}) != std::future_status::ready;
+      }
+    };
+  };
+  end(lease);
+  platform.each_read = nullptr;
+  EXPECT_LE(reads, 3) << "about settle_time on the clock, not settle_time / settle_step queries";
+  EXPECT_FALSE(held) << "the manager's lock isn't held while KScreen is asked";
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "then KWin's own check of the output";
 }
 
 TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {

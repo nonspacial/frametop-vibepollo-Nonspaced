@@ -9,8 +9,9 @@
  * recorded window is noted (where it was placed). Before the next write, a recorded window that is
  * no longer where it was placed was moved by its user, and is let go: it stays where they put it;
  * unless the output it was placed on has gone, when KWin moved it again.
- * When the desk layout is back, every recorded window still there goes home, unless its monitor
- * isn't back.
+ * When the desk layout is back, every recorded window still where it was last placed goes home,
+ * unless its monitor isn't back; the move is checked against that place, so one its user moves
+ * meanwhile (during the end's own steps too) stays.
  *
  * A window's place is its output and its frame geometry from that output's top left, in KDE's
  * logical units: a monitor the VR layout moves takes its windows with it, so only a change of
@@ -99,14 +100,25 @@ namespace frametop_monitors {
       }
     }
 
-    /// The desk layout is back: the moves that take each recorded window still there home, where
-    /// its monitor is one of `on` and it isn't home already. The record is cleared.
-    std::vector<window_move_t> returns(const std::vector<window_t> &now, const std::set<std::string> &on) {
+    /// The desk layout is back: the moves that take each recorded window home, where its monitor
+    /// is one of `on` and it isn't home already. Each is still where it was last placed (the move
+    /// is from that place: KWin's script checks it again), or KWin moved it since because the
+    /// output it was placed on isn't in `outputs_on` any more (nullopt: not known, so it can't be
+    /// told and it stays). The record is cleared.
+    std::vector<window_move_t> returns(const std::vector<window_t> &now, const std::set<std::string> &on,
+                                       const std::optional<std::set<std::string>> &outputs_on) {
       std::vector<window_move_t> moves;
       for (const auto &[id, t] : tracked_) {
         const auto *w = find(now, id);
         if (!w || !on.contains(t.home.output) || same_place(*w, t.home)) continue;
-        moves.push_back({*w, t.home});
+        auto from = *w;
+        if (t.placed && !same_place(*w, *t.placed)) {
+          const bool by_kwin = outputs_on && !outputs_on->contains(t.placed->output);
+          if (!by_kwin) continue;  // its user moved it
+        } else if (t.placed) {
+          from = *t.placed;
+        }
+        moves.push_back({from, t.home});
       }
       tracked_.clear();
       return moves;

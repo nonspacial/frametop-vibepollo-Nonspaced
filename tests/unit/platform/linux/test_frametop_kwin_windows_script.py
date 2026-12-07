@@ -17,13 +17,27 @@ function workspaceOf(outputs, windows) {
   return {
     screens: outputs,
     windowList: () => windows,
-    sendClientToScreen: (w, o) => { w._output = o; w._geometry = Object.assign({}, o.geometry); },
+    // As KWin 6.8 (Window::sendToOutput): fitted to the output, and its transients carried along
+    // with it, recursively (here to the output's top left corner, 1,1).
+    sendClientToScreen: (w, o) => {
+      w._output = o;
+      w._geometry = Object.assign({}, o.geometry);
+      const carry = (parent) => {
+        for (const t of windows) {
+          if (t.transientFor !== parent) continue;
+          t._output = o;
+          t._geometry = {x: o.geometry.x + 1, y: o.geometry.y + 1, width: t._geometry.width, height: t._geometry.height};
+          carry(t);
+        }
+      };
+      carry(w);
+    },
   };
 }
 function window(id, out, x, y, width, height, extra = {}) {
   const w = Object.assign({internalId: id, managed: true, deleted: false, normalWindow: true, dialog: false,
                            utility: false, moveable: true, moveableAcrossScreens: true, fullScreen: false,
-                           maximizeMode: 0, tile: null}, extra);
+                           maximizeMode: 0, tile: null, transientFor: null}, extra);
   w._output = out;
   w._geometry = {x: out.geometry.x + x, y: out.geometry.y + y, width, height};
   w._ignoreCopies = !!extra.ignoreCopies;
@@ -108,6 +122,45 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   ]}, [dp, hdmi], [w1]);
   assert.deepStrictEqual(result.moved, [id1]);
   assert.deepStrictEqual(rel(w1), {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700});
+}
+// Sol S2: sending a maximised window to its output carries its transients along. One whose dialog
+// isn't going back with it (moved by its user) isn't sent; one whose dialog is goes, and the
+// dialog lands at its own place.
+{
+  const parent = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
+  const dialog = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transientFor: parent});
+  const alone = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+  ]}, [dp, hdmi], [parent, dialog]);
+  assert.deepStrictEqual(alone.skipped, [id1]);
+  assert.strictEqual(parent._output, hdmi);
+  assert.deepStrictEqual(rel(dialog), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the dialog stays put');
+  const both = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+    {id: id2, from: {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, to: {output: 'DP-2', x: 40, y: 50, width: 300, height: 200}},
+  ]}, [dp, hdmi], [parent, dialog]);
+  assert.deepStrictEqual(both.moved.sort(), [id1, id2].sort());
+  assert.strictEqual(parent._output, dp);
+  assert.deepStrictEqual(rel(dialog), {output: 'DP-2', x: 40, y: 50, width: 300, height: 200});
+  // Listed after its parent too.
+  const p2 = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3});
+  const d2 = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transientFor: p2});
+  const reversed = run({moves: [
+    {id: id2, from: {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, to: {output: 'DP-2', x: 40, y: 50, width: 300, height: 200}},
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+  ]}, [dp, hdmi], [d2, p2]);
+  assert.deepStrictEqual(reversed.moved.sort(), [id1, id2].sort());
+  assert.deepStrictEqual(rel(d2), {output: 'DP-2', x: 40, y: 50, width: 300, height: 200});
+}
+
+// Sol S3: a full-screen window isn't moveable within its screen, but moves across screens.
+{
+  const full = window(id1, hdmi, 0, 0, 3072, 1728, {fullScreen: true, moveable: false});
+  const result = run({moves: [
+    {id: id1, from: {output: 'HDMI-A-1', x: 0, y: 0, width: 3072, height: 1728}, to: {output: 'DP-2', x: 0, y: 0, width: 1920, height: 1080}},
+  ]}, [dp, hdmi], [full]);
+  assert.deepStrictEqual(result.moved, [id1]);
+  assert.strictEqual(full._output, dp);
 }
 console.log('Frametop KWin window script: passed');
 '''

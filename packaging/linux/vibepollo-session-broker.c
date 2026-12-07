@@ -1294,7 +1294,12 @@ static bool managed_focus_arguments_are_safe(int argc, char **argv) {
  * to their monitors ("move" and one word per window, at most
  * VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES). A word is a
  * window id, connector names and integers; the worker parses it again and its
- * KWin script gets it as JSON data, never as code. */
+ * KWin script gets it as JSON data, never as code.
+ * Permission: the authenticated service UID may list (output and geometry, no
+ * titles) and move any managed normal window, dialog or utility on the bound
+ * desktop, Frametop streaming or not; like display-apply, the broker has no
+ * view of the host's state. The host moves one only when a Frametop session's
+ * desk layout comes back (docs/linux/AGENTS.md). */
 static bool kwin_windows_arguments_are_safe(int argc, char **argv) {
   if (argc == 3) return !strcmp(argv[2], "list");
   if (argc < 4 || argc > 3 + VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES || strcmp(argv[2], "move")) return false;
