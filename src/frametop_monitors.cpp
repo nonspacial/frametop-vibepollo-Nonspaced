@@ -82,7 +82,8 @@ namespace frametop_monitors {
       schedule_ {std::move(schedule)},
       grace_ {grace},
       log_ {std::move(log)},
-      host_ {std::move(host)} {}
+      host_ {std::move(host)},
+      admission_ {platform.keeps_desk_layout() ? 1 : 0} {}
 
   void manager_t::log(const std::string &line) const {
     if (log_) log_(line);
@@ -171,6 +172,7 @@ namespace frametop_monitors {
     // On disk too: a restart before the next session still records nothing, and the flag
     // without its record is gone.
     if (desk_unknown_) save_locked();
+    publish_locked();
   }
 
   bool manager_t::load() {
@@ -180,31 +182,34 @@ namespace frametop_monitors {
   }
 
   bool manager_t::start() {
-    // The host's own recovery after a restart (its queued display cleanup) runs first: the
-    // desk layout is written on top of it.
-    bool settled = true;
-    if (platform_.keeps_desk_layout() && host_.latest_cleanup && host_.cleanup_done) {
-      if (const auto ticket = host_.latest_cleanup(); ticket) settled = host_.cleanup_done(ticket);
+    // The host's own recovery after a restart (the display cleanup it queued at its start)
+    // runs first: the desk layout is written on top of it. Its ticket is read once, and every
+    // try waits for that one.
+    std::uint64_t ticket = 0;
+    {
+      std::lock_guard lock {mutex_};
+      if (!recovery_ticket_) recovery_ticket_ = host_.recovery_cleanup ? host_.recovery_cleanup() : 0;
+      ticket = *recovery_ticket_;
     }
+    const bool settled = !platform_.keeps_desk_layout() || !ticket || !host_.cleanup_done || host_.cleanup_done(ticket);
     std::lock_guard lock {mutex_};
     load_locked();
     if (recovered_) return true;
     // A stream that came since owns what is changed now: its release (and grace) puts it back.
     if (held_) {
       recovered_ = true;
-      return true;
-    }
-    if (desk_) {
+    } else if (desk_) {
       if (!settled) {
         log("the host's display recovery hasn't finished: the desk layout goes back later");
         return false;
       }
       log("putting back the desk layout a previous run recorded");
       recovered_ = write_desk_locked(desk_write_e::end);
-      return recovered_;
+    } else {
+      log("putting back the monitors a previous run changed");
+      recovered_ = restore_all_locked();
     }
-    log("putting back the monitors a previous run changed");
-    recovered_ = restore_all_locked();
+    publish_locked();
     return recovered_;
   }
 
@@ -218,10 +223,20 @@ namespace frametop_monitors {
     return {};
   }
 
-  std::string manager_t::launch_refusal() {
-    std::lock_guard lock {mutex_};
-    load_locked();
-    return refusal_locked();
+  std::string manager_t::launch_refusal() const {
+    switch (admission_.load(std::memory_order_acquire)) {
+      case 1:
+        return "the desk layout a previous run left isn't back yet";
+      case 2:
+        return "Frametop's last session is still being put back";
+      default:
+        return {};
+    }
+  }
+
+  void manager_t::publish_locked() {
+    const auto why = refusal_locked();
+    admission_.store(why.empty() ? 0 : recovered_ ? 2 : 1, std::memory_order_release);
   }
 
   bool manager_t::session_owns_virtual_monitors() const {
@@ -241,6 +256,7 @@ namespace frametop_monitors {
           log("a Frametop stream came back before its session's end released anything: the session carries on");
           ending_.reset();
           live_ = true;
+          publish_locked();
         }
         if (why.empty() && !live_) why = connect_locked();
         if (!why.empty()) {
@@ -375,7 +391,9 @@ namespace frametop_monitors {
   }
 
   void manager_t::retry_locked(const std::string &why) {
-    log(why + ": the desk layout stays recorded, and this is tried again in " +
+    // No cap: a desk layout half put back is worse than a wait. It shows in state().
+    ending_why_ = why;
+    log(why + ": the desk layout stays recorded, Frametop's connects wait, and this is tried again in " +
         std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) + " s");
     if (schedule_) restore_later_locked(++generation_, grace_);
   }
@@ -405,6 +423,7 @@ namespace frametop_monitors {
         std::lock_guard lock {mutex_};
         if (!current() || !ending_) return false;
         ending_->committed = true;  // hold() refuses from now on, until the end is done
+        publish_locked();
         return true;
       }) :
                                                              release_t {};
@@ -427,13 +446,30 @@ namespace frametop_monitors {
       ending = *ending_;
     }
     if (ending.step == step_e::confirm) {
-      // 3. A release can succeed with the connector still there (the last output to capture).
-      const bool retired = ending.outputs.empty() || !host_.retired || host_.retired(ending.outputs);
+      // 3. A release can succeed with the connector still there: KDE keeps it as the last
+      // output to capture while no real monitor is on (the VR layout). Its owner is gone, so it
+      // goes by its name from step 1, once the desk layout's real monitors are back to take
+      // over. Every retry starts here.
+      bool retired = ending.outputs.empty() || !host_.retired || host_.retired(ending.outputs);
+      if (!retired) {
+        {
+          std::lock_guard lock {mutex_};
+          if (!current() || !ending_) return;
+          if (desk_ && !write_desk_locked(desk_write_e::keep_record)) {
+            return retry_locked("the desk layout couldn't be written: " + last_error_);
+          }
+        }
+        retired = host_.retire_outputs && host_.retire_outputs([this, &current] {
+          std::lock_guard lock {mutex_};
+          return current();
+        }, ending.outputs);
+      }
       std::lock_guard lock {mutex_};
       if (!current() || !ending_) return;
       if (!retired) {
-        ending_->step = step_e::release;  // release again, and a new cleanup
-        return retry_locked("a virtual monitor of Frametop's is still connected");
+        std::string names;
+        for (const auto &o : ending.outputs) names += (names.empty() ? "" : ", ") + o;
+        return retry_locked("a virtual monitor of Frametop's is still connected (" + names + ")");
       }
       ending_->step = step_e::write;
     }
@@ -442,9 +478,11 @@ namespace frametop_monitors {
     // 4 and 5: the recorded layout, never one read back; each entry put back goes, and the
     // flag with the last. Without a record (the store unreadable): what the plan changed.
     if (desk_ ? !write_desk_locked(desk_write_e::end) : !restore_all_locked()) {
-      return retry_locked("the desk layout couldn't be written");
+      return retry_locked("the desk layout couldn't be written: " + last_error_);
     }
     ending_.reset();
+    ending_why_.clear();
+    publish_locked();
     if (desk_unknown_) {
       desk_unknown_ = false;  // the session it kept from recording is over
       save_locked();
@@ -713,6 +751,14 @@ namespace frametop_monitors {
     return {};
   }
 
+  json manager_t::desk_restore_state() const {
+    static constexpr const char *steps[] {"release the virtual monitors", "wait for the host's display cleanup",
+                                          "retire their connectors", "write the desk layout"};
+    if (!ending_) return {{"pending", false}};
+    return {{"pending", true}, {"step", steps[static_cast<int>(ending_->step)]}, {"why", ending_why_},
+            {"outputs", ending_->outputs}};
+  }
+
   json manager_t::state() {
     std::lock_guard lock {mutex_};
     load_locked();
@@ -746,6 +792,7 @@ namespace frametop_monitors {
             {"others_off", others_off_},
             {"streams", holders_},
             {"vr_layout", desk_.has_value()},
+            {"desk_restore", desk_restore_state()},
             {"applies", holders_ > 0 || !set_.empty()},
             {"grace_seconds", std::chrono::duration_cast<std::chrono::seconds>(grace_).count()},
             {"error", now ? last_error_ : std::string {"couldn't read the monitors"}}};

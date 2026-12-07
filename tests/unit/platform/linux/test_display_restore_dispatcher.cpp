@@ -71,3 +71,37 @@ TEST(LinuxDisplayRestoreDispatcher, ShutdownCancelsLongDelayAndRejectsFurtherWor
   EXPECT_EQ(calls, 0U);
   EXPECT_FALSE(dispatcher.submit(2, [&](std::stop_token) { ++calls; }));
 }
+
+TEST(LinuxDisplayRestoreDispatcher, ACompletedTicketIsSettledThoughANewerOneWaits) {
+  dispatcher_t dispatcher;
+  std::promise<void> first_done;
+  ASSERT_TRUE(dispatcher.submit(1, [&](std::stop_token) { first_done.set_value(); }));
+  ASSERT_EQ(first_done.get_future().wait_for(1s), std::future_status::ready);
+  ASSERT_TRUE(dispatcher.wait_settled(1, 1s));
+  ASSERT_TRUE(dispatcher.submit(2, [](std::stop_token) {}, 24h));  // a later, delayed cleanup
+  EXPECT_TRUE(dispatcher.wait_settled(1, 50ms)) << "1 ran; 2 isn't its work";
+  EXPECT_FALSE(dispatcher.wait_settled(2, 50ms));
+}
+
+TEST(LinuxDisplayRestoreDispatcher, AReplacedTicketFollowsTheRequestThatCarriesIt) {
+  dispatcher_t dispatcher;
+  ASSERT_TRUE(dispatcher.submit(1, [](std::stop_token) {}, 24h));
+  ASSERT_TRUE(dispatcher.submit(2, [](std::stop_token) {}, 24h));  // replaces 1's pending request
+  EXPECT_FALSE(dispatcher.wait_settled(1, 50ms)) << "2 carries 1's work";
+  dispatcher.cancel(2);
+  EXPECT_TRUE(dispatcher.wait_settled(1, 1s));
+}
+
+TEST(LinuxDisplayRestoreDispatcher, ARunningTicketIsWaitedFor) {
+  dispatcher_t dispatcher;
+  std::latch entered {1}, release {1};
+  ASSERT_TRUE(dispatcher.submit(1, [&](std::stop_token) {
+    entered.count_down();
+    release.wait();
+  }));
+  entered.wait();
+  EXPECT_FALSE(dispatcher.wait_settled(1, 50ms));
+  release.count_down();
+  EXPECT_TRUE(dispatcher.wait_settled(1, 1s));
+  EXPECT_TRUE(dispatcher.wait_settled(7, 50ms)) << "never submitted";
+}

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <future>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,7 +48,10 @@ namespace {
       return desk;
     }
 
+    std::function<void()> while_reading;  // runs inside the next read (the manager's lock held)
+
     std::optional<inventory_t> inventory() override {
+      if (auto run = std::exchange(while_reading, nullptr)) run();
       if (!readable) return std::nullopt;
       return now;
     }
@@ -766,6 +770,9 @@ namespace {
     std::function<void()> host_restore;  // what a cleanup does to the monitors when it runs
     bool keeps_connector = false;  // a cleanup leaves the connectors connected (Linux's last output)
     std::function<void()> while_waiting;  // runs inside step 2
+    std::uint64_t recovery = 0;  // the host's start-up recovery ticket
+    int retires = 0;  // step 3's by-name retires
+    bool retire_ok = true;
 
     void SetUp() override {
       FrametopMonitors::SetUp();
@@ -786,6 +793,7 @@ namespace {
           r.released = false;
           return r;
         }
+        if (virtual_monitors.empty()) return r;  // as nvhttp: no owners, nothing released or dispatched
         r.outputs = std::exchange(virtual_monitors, {});
         r.cleanup = ++dispatched;
         queued.push_back(r.cleanup);
@@ -798,8 +806,19 @@ namespace {
         run_cleanup(ticket);
         return true;
       };
-      host.latest_cleanup = [this] {
-        return dispatched;
+      host.recovery_cleanup = [this] {
+        return recovery;
+      };
+      host.retire_outputs = [this](const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs) {
+        ++retires;
+        if (!still_wanted() || !retire_ok) return false;
+        // As Linux: a released connector goes only once another output can be captured, which
+        // the desk layout's real monitors are.
+        if (!desk_is_back()) return false;
+        std::erase_if(connected, [&](const std::string &c) {
+          return std::find(outputs.begin(), outputs.end(), c) != outputs.end();
+        });
+        return true;
       };
       host.retired = [this](const std::vector<std::string> &outputs) {
         return std::none_of(outputs.begin(), outputs.end(), [&](const std::string &o) {
@@ -989,7 +1008,7 @@ TEST_F(FrametopDeskLayout, AStreamOrPlanBeforeStartReadsTheStoreFirst) {
 
 TEST_F(FrametopDeskLayout, StartWaitsForTheRestartsOwnRecovery) {
   crashed_in_vr();
-  queued.push_back(dispatched = 4);  // the restart queued its saved-topology recovery
+  queued.push_back(recovery = dispatched = 4);  // the restart queued its saved-topology recovery
   host_restore = [&] {
     platform.get("B").place = {{"x", 4000}, {"y", 0}};
   };
@@ -1055,22 +1074,90 @@ TEST_F(FrametopDeskLayout, ACleanupNotDoneKeepsTheRecordAndRetries) {
   EXPECT_EQ(manager.launch_refusal(), "");
 }
 
-TEST_F(FrametopDeskLayout, AConnectorStillConnectedKeepsTheRecordAndRetries) {
+TEST_F(FrametopDeskLayout, TheLastOutputConnectorIsRetiredByNameOnceTheDeskIsBack) {
   auto manager = make();
   auto lease = manager.hold();
   virtual_monitor("Virtual-1");
   vr_layout();
-  keeps_connector = true;  // the release took, the cleanup "ran", the connector stayed
+  keeps_connector = true;  // released, cleaned up, and kept as the last output to capture
   lease.reset();
   timers.run_all();
-  EXPECT_FALSE(desk_is_back()) << "not written while a virtual monitor is still there";
-  EXPECT_TRUE(flag_on_disk());
-  ASSERT_EQ(timers.pending.size(), 1u);
-  keeps_connector = false;
-  timers.run_all();  // released again: a new cleanup this time retires it
-  EXPECT_TRUE(connected.empty());
+  EXPECT_EQ(releases, 1);
+  EXPECT_EQ(retires, 1);
+  EXPECT_TRUE(connected.empty()) << "retired by its name from step 1";
   EXPECT_TRUE(desk_is_back());
   EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, ARetireThatFailsIsTriedAgainByNameWithNoOwnerLeft) {
+  auto manager = make();
+  auto lease = manager.hold();
+  virtual_monitor("Virtual-1");
+  vr_layout();
+  keeps_connector = true;
+  retire_ok = false;
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back()) << "written first, so a real monitor can take over";
+  EXPECT_TRUE(flag_on_disk()) << "not cleared while the connector is there";
+  EXPECT_EQ(connected, (std::vector<std::string> {"Virtual-1"}));
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_NE(manager.launch_refusal(), "");
+  retire_ok = true;
+  timers.run_all();
+  EXPECT_EQ(releases, 1) << "its owner is gone: the retry goes by name";
+  EXPECT_EQ(retires, 2);
+  EXPECT_TRUE(connected.empty());
+  EXPECT_FALSE(flag_on_disk());
+  EXPECT_EQ(manager.launch_refusal(), "");
+}
+
+TEST_F(FrametopDeskLayout, StartWaitsForTheRestartsOwnRecoveryTicketAcrossRetries) {
+  crashed_in_vr();
+  queued = {4, 5};
+  recovery = 4;  // the recovery the restart submitted
+  dispatched = 5;  // a newer cleanup since
+  platform.readable = false;
+  auto manager = make();
+  EXPECT_FALSE(manager.start());
+  platform.readable = true;
+  EXPECT_TRUE(manager.start());
+  EXPECT_EQ(waited, (std::vector<std::uint64_t> {4, 4})) << "its own ticket, kept across tries";
+}
+
+TEST_F(FrametopDeskLayout, TheLaunchRefusalNeverWaitsForTheManager) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  lease.reset();
+  std::future<std::string> refusal;
+  bool answered = false;
+  platform.while_reading = [&] {
+    // A launch asks while the end reads KScreen under the manager's lock.
+    refusal = std::async(std::launch::async, [&] {
+      return manager.launch_refusal();
+    });
+    answered = refusal.wait_for(std::chrono::milliseconds {300}) == std::future_status::ready;
+  };
+  timers.run_all();
+  EXPECT_TRUE(answered) << "lock-free";
+  EXPECT_NE(refusal.get(), "") << "the end is under way";
+}
+
+TEST_F(FrametopDeskLayout, APendingDeskRestoreIsInTheState) {
+  auto manager = make();
+  auto lease = manager.hold();
+  vr_layout();
+  EXPECT_EQ(manager.state()["desk_restore"]["pending"], false);
+  lease.reset();
+  platform.refuse = "busy";
+  timers.run_all();
+  const auto pending = manager.state()["desk_restore"];
+  EXPECT_EQ(pending["pending"], true);
+  EXPECT_NE(pending.value("why", std::string {}).find("busy"), std::string::npos) << pending.dump();
+  platform.refuse.clear();
+  timers.run_all();
+  EXPECT_EQ(manager.state()["desk_restore"]["pending"], false);
 }
 
 TEST_F(FrametopDeskLayout, AReleaseThatFailsKeepsTheRecordAndRetries) {

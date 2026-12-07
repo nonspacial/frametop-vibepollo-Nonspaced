@@ -101,13 +101,17 @@ namespace frametop_monitors::service {
             const auto hooks = current_host();
             return !hooks.cleanup_done || hooks.cleanup_done(ticket);
           };
-          host.latest_cleanup = [] {
+          host.recovery_cleanup = [] {
             const auto hooks = current_host();
-            return hooks.latest_cleanup ? hooks.latest_cleanup() : 0;
+            return hooks.recovery_cleanup ? hooks.recovery_cleanup() : 0;
           };
           host.retired = [](const std::vector<std::string> &outputs) {
             const auto hooks = current_host();
             return !hooks.retired || hooks.retired(outputs);
+          };
+          host.retire_outputs = [](const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs) {
+            const auto hooks = current_host();
+            return !hooks.retire_outputs || hooks.retire_outputs(still_wanted, outputs);
           };
           s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }

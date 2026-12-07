@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <string_view>
 #include <utility>
@@ -107,10 +108,16 @@ namespace frametop_monitors {
       std::function<release_t(const std::function<bool()> &still_wanted)> release_virtual_monitors;
       /// Step 2: waits a while for the cleanup `ticket` to have run (or been dropped); true then.
       std::function<bool(std::uint64_t ticket)> cleanup_done;
-      /// The newest display cleanup the host has dispatched (a restart's recovery): 0 for none.
-      std::function<std::uint64_t()> latest_cleanup;
-      /// Step 3: whether each of `outputs` is retired (gone, disconnected or off).
+      /// The ticket of the display recovery the host queued at its start (0: none), kept as is.
+      std::function<std::uint64_t()> recovery_cleanup;
+      /// Step 3: whether each of `outputs` is retired (gone, disconnected, off, or another
+      /// client's now).
       std::function<bool(const std::vector<std::string> &outputs)> retired;
+      /// Step 3, when one isn't: under the stream lifecycle gate, if `still_wanted()` there,
+      /// disconnects each of `outputs` by name (they have no owner left to release); true when
+      /// all are retired after. With the desk layout written first, a real monitor is there to
+      /// take over as the output to capture.
+      std::function<bool(const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs)> retire_outputs;
     };
 
     /// After the last stream ends, the plan holds this long, so a reconnect doesn't flash the
@@ -134,9 +141,9 @@ namespace frametop_monitors {
     bool start();
 
     /// Why a Frametop launch can't start now ("" if it can): a session's end or the previous
-    /// run's recovery isn't settled. Cheap and non-blocking: asked before the stream lifecycle
-    /// gate, which those take. hold() checks again.
-    std::string launch_refusal();
+    /// run's recovery isn't settled. Lock-free (a published snapshot): asked under the launch
+    /// request lock, so it never waits for a restore. hold() checks again, authoritatively.
+    std::string launch_refusal() const;
 
     /// A Frametop stream (a display, or on KDE a virtual monitor): the plan applies while any
     /// hold lives, and for the grace after. The first one of a session is Frametop's connect (see
@@ -187,7 +194,8 @@ namespace frametop_monitors {
     /// taken, else why not (nothing changed).
     std::string set_plan(const nlohmann::json &body);
 
-    /// The monitors as they are, the plan, and whether it applies now.
+    /// The monitors as they are, the plan, whether it applies now, and on KDE the desk layout:
+    /// whether a restore of it is pending, at which step and why.
     nlohmann::json state();
 
     int holders() const;
@@ -242,6 +250,10 @@ namespace frametop_monitors {
     void put_back(std::uint64_t generation);
     /// A step didn't complete: everything stays, and put_back() runs again a grace later.
     void retry_locked(const std::string &why);
+    /// Publishes refusal_locked() for launch_refusal().
+    void publish_locked();
+    /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
+    nlohmann::json desk_restore_state() const;
 
     platform_t &platform_;
     store_t &store_;
@@ -286,5 +298,9 @@ namespace frametop_monitors {
       std::uint64_t cleanup = 0;
     };
     std::optional<ending_t> ending_;
+    std::string ending_why_;  // why its last try didn't complete
+    std::optional<std::uint64_t> recovery_ticket_;  // the host's start-up recovery, read once (start())
+    // refusal_locked(), for launch_refusal(): 0 none, 1 the previous run, 2 the last end.
+    std::atomic<int> admission_ {0};
   };
 }  // namespace frametop_monitors

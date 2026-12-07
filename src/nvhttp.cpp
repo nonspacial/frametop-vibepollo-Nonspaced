@@ -7400,28 +7400,34 @@ launch_session->exact_target_hold.reset();
       cleanup_virtual_display_if_idle_locked();
   #endif
   #ifdef __linux__
-      // The ticket of the cleanup that may have just dispatched (or the newest before it).
-      result.cleanup = platf::linux_private_display::cleanup_ticket();
+      // The ticket the cleanup just dispatched was submitted with (or the newest before it,
+      // whose restore must finish before the desk layout goes on top too).
+      result.cleanup = platf::linux_private_display::last_cleanup_ticket();
   #endif
       return result;
     }
 
-    // Step 3: each output is gone from KScreen's configuration, disconnected or off.
+    // Step 3: each output is gone, disconnected, off, or a client's again.
     bool frametop_outputs_retired(const std::vector<std::string> &outputs) {
   #ifdef __linux__
-      const auto configuration = platf::linux_private_display::kscreen_configuration();
-      if (!configuration || !configuration->is_object() || !configuration->contains("outputs") ||
-          !(*configuration)["outputs"].is_array()) {
-        return false;
-      }
-      for (const auto &output : (*configuration)["outputs"]) {
-        if (!output.is_object()) continue;
-        const auto name = output.value("name", std::string {});
-        if (std::find(outputs.begin(), outputs.end(), name) == outputs.end()) continue;
-        if (output.value("connected", false) && output.value("enabled", false)) return false;
-      }
-  #endif
+      return platf::linux_private_display::outputs_retired(outputs);
+  #else
       return true;
+  #endif
+    }
+
+    // Step 3 when one isn't: by name (its owner is gone), under the lifecycle gate, if
+    // `still_wanted` there.
+    bool retire_frametop_outputs(const std::function<bool()> &still_wanted, const std::vector<std::string> &outputs) {
+      host_stream_control::activity_guard_t activity;
+      if (!activity) return false;
+      std::unique_lock lifecycle_lock {stream_lifecycle_mutex()};
+      if (still_wanted && !still_wanted()) return false;
+  #ifdef __linux__
+      return platf::linux_private_display::retire_released_outputs(outputs);
+  #else
+      return true;
+  #endif
     }
 
     // A paired client's name, by uuid ("" for none).
@@ -7470,14 +7476,15 @@ launch_session->exact_target_hold.reset();
         return true;
   #endif
       },
-      .latest_cleanup = []() -> std::uint64_t {
+      .recovery_cleanup = []() -> std::uint64_t {
   #ifdef __linux__
-        return platf::linux_private_display::cleanup_ticket();
+        return platf::linux_private_display::recovery_ticket();
   #else
         return 0;
   #endif
       },
       .retired = frametop_outputs_retired,
+      .retire_outputs = retire_frametop_outputs,
     });
   }
 

@@ -1160,6 +1160,14 @@ namespace platf::linux_private_display {
     }
   }  // namespace
 
+  namespace {
+    // Frametop's desk layout waits for restores by the ticket they were submitted with.
+    std::atomic<std::uint64_t> last_submitted_ticket {0};
+    std::atomic<std::uint64_t> startup_recovery_ticket {0};
+  }  // namespace
+
+  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset, std::uint64_t *ticket = nullptr);
+
   bool initialize() {
     auto target_mutation = display_target::leases().begin_mutation();
     if (!target_mutation) return false;
@@ -1187,7 +1195,9 @@ namespace platf::linux_private_display {
       // Hot-unplug can precede KWin's final baseline reapply. The durable
       // marker owns that unfinished restore even after every private output
       // has disconnected; never refresh it from the interrupted topology.
-      schedule_revert({}, "recover saved topology after host restart");
+      std::uint64_t ticket = 0;
+      (void) dispatch_restore({}, "recover saved topology after host restart", false, &ticket);
+      startup_recovery_ticket.store(ticket, std::memory_order_release);
       BOOST_LOG(info) << "Linux private display: queued saved topology recovery for the current session.";
       return true;
     }
@@ -3002,7 +3012,7 @@ namespace platf::linux_private_display {
     }
   }  // namespace
 
-  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset) {
+  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset, std::uint64_t *ticket) {
     if (process_shutdown_preserve_requested()) {
       return true;
     }
@@ -3113,6 +3123,10 @@ namespace platf::linux_private_display {
         }
       }, std::max(delay, std::chrono::milliseconds::zero()));
     if (!accepted) BOOST_LOG(warning) << "Linux display helper: restore request was not accepted.";
+    if (accepted) {
+      last_submitted_ticket.store(generation, std::memory_order_release);
+      if (ticket) *ticket = generation;
+    }
     return accepted;
   }
 
@@ -3134,8 +3148,65 @@ namespace platf::linux_private_display {
     manager.restore_dispatcher.cancel(generation);
   }
 
-  std::uint64_t cleanup_ticket() {
-    return state().cleanup_generation.load(std::memory_order_acquire);
+  std::uint64_t last_cleanup_ticket() {
+    return last_submitted_ticket.load(std::memory_order_acquire);
+  }
+
+  std::uint64_t recovery_ticket() {
+    return startup_recovery_ticket.load(std::memory_order_acquire);
+  }
+
+  bool outputs_retired(const std::vector<std::string> &names) {
+    const auto configuration = query_configuration();
+    if (!configuration || !configuration->contains("outputs")) return false;
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    for (const auto &name : names) {
+      if (std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+            return entry.second == name;
+          })) {
+        continue;  // a client's again
+      }
+      if (const auto *output = find_output(*configuration, name); output && connected(*output) && enabled(*output)) return false;
+    }
+    return true;
+  }
+
+  bool retire_released_outputs(const std::vector<std::string> &names) {
+    auto target_mutation = display_target::leases().begin_mutation();
+    if (!target_mutation || process_shutdown_preserve_requested()) return false;
+    auto &manager = state();
+    {
+      std::lock_guard lock {manager.mutex};
+      const auto configuration = query_configuration();
+      if (!configuration || !configuration->contains("outputs")) return false;
+      const auto capture_outputs = capture_output_names();
+      for (const auto &name : names) {
+        if (!is_managed_output(name)) continue;
+        if (std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+              return entry.second == name;
+            })) {
+          continue;  // a client's again: not Frametop's to disconnect
+        }
+        const auto *output = find_output(*configuration, name);
+        if (!output || !connected(*output)) continue;
+        const bool has_capture_ready_survivor = std::ranges::any_of((*configuration)["outputs"], [&](const json &other) {
+          const auto other_name = other.value("name", std::string {});
+          return other_name != name && connected(other) && enabled(other) &&
+                 std::ranges::find(capture_outputs, other_name) != capture_outputs.end();
+        });
+        if (!has_capture_ready_survivor) {
+          BOOST_LOG(warning) << "Frametop: released output " << name << " is still the only output to capture; kept for now.";
+          return false;
+        }
+        if (!disconnect_managed_output(name)) {
+          BOOST_LOG(error) << "Frametop: couldn't disconnect released output " << name << '.';
+          return false;
+        }
+        BOOST_LOG(info) << "Frametop: disconnected released output " << name << '.';
+      }
+    }
+    return outputs_retired(names);
   }
 
   bool wait_cleanup(const std::uint64_t ticket, const std::chrono::milliseconds timeout) {
