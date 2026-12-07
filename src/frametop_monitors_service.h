@@ -66,8 +66,9 @@ namespace frametop_monitors::service {
   std::string set_plan(const nlohmann::json &body);
 
   /// POST /api/frametop/layout: Frametop's VR layout (frametop_vr_layout.h), its virtual monitors'
-  /// outputs looked up first. "" when taken, else why not.
-  std::string set_vr_layout(const nlohmann::json &body);
+  /// paired clients looked up first. "" when taken, with *taken "written", "pending" (for the next
+  /// connect) or "stale" (older than one taken); else why not (and it's not kept).
+  std::string set_vr_layout(const nlohmann::json &body, std::string *taken = nullptr);
 
   /// The Remote Monitor composition with Frametop's VR layout in force (with_vr_layout); as
   /// composed while it isn't, or where there's no manager.

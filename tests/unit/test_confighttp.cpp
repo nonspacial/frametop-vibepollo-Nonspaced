@@ -370,4 +370,31 @@ namespace confighttp {
     EXPECT_EQ(extracted, raw_token);
   }
 
+  // Frametop's layout route through the request check itself (#19): Frametop's token for a host's
+  // displays (POST on /api/frametop/monitors) reaches it; one that can only read the plan doesn't.
+  TEST(ConfigHttpFrametopLayoutAuth, TheMonitorsPlansTokenReachesTheLayoutRoute) {
+    const auto policy_with = [](std::map<std::string, std::set<std::string>> scopes) {
+      policy::RequestAuthDependencies deps;
+      deps.remote_allowed = [](const std::string &) { return true; };
+      deps.credentials_configured = [] { return true; };
+      deps.credentials_valid = [](const std::string &, const std::string &) { return false; };
+      deps.bearer_valid = [scopes](const std::string &, const std::string &path, const std::string &method) {
+        const auto it = scopes.find(path);
+        return it != scopes.end() && it->second.contains(method);
+      };
+      deps.session_valid = [](const std::string &) { return false; };
+      deps.decode_base64 = [](const std::string &value) { return value; };
+      deps.cookie_unescape = [](const std::string &value) { return value; };
+      deps.https_port = [] { return std::uint16_t {47990}; };
+      return policy::RequestAuthPolicy(std::move(deps));
+    };
+    const auto frametop = policy_with({{"/api/display-devices", {"GET"}}, {"/api/frametop/monitors", {"GET", "POST"}}});
+    EXPECT_TRUE(frametop.check("10.0.0.2", "Bearer t", "/api/frametop/layout", "POST").ok);
+    EXPECT_FALSE(frametop.check("10.0.0.2", "Bearer t", "/api/clients/display-layout", "PUT").ok) << "the generic route stays out";
+    const auto reader = policy_with({{"/api/frametop/monitors", {"GET"}}});
+    const auto refused = reader.check("10.0.0.2", "Bearer t", "/api/frametop/layout", "POST");
+    EXPECT_FALSE(refused.ok);
+    EXPECT_EQ(refused.code, SimpleWeb::StatusCode::client_error_forbidden);
+  }
+
 }  // namespace confighttp

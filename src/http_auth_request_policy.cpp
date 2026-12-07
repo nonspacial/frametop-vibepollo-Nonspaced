@@ -1,4 +1,5 @@
 #include "http_auth_request_policy.h"
+#include "frametop_vr_layout.h"
 
 #include <boost/algorithm/string.hpp>
 #include <filesystem>
@@ -60,7 +61,8 @@ namespace confighttp::policy {
     if (!is_api || base_path == "/api/auth/login" || base_path == "/api/auth/logout" || base_path == "/api/csrf-token") return {true, StatusCode::success_ok, {}, {}};
     if (!_dependencies.credentials_configured()) return make_error(StatusCode::client_error_unauthorized, "Credentials not configured");
     if (auth_header.empty()) return make_error(StatusCode::client_error_unauthorized, "Unauthorized");
-    if (auth_header.starts_with("Bearer ")) return check_bearer(auth_header, path, method);
+    // Frametop's layout route is authorised as its monitors plan is: the token it already has.
+    if (auth_header.starts_with("Bearer ")) return check_bearer(auth_header, frametop_monitors::scope_path(path), method);
     if (auth_header.starts_with("Session ")) return check_session(auth_header);
     if (const auto space = auth_header.find(' '); space != std::string::npos && boost::iequals(auth_header.substr(0, space), "Basic")) return check_basic(auth_header);
     return make_error(StatusCode::client_error_unauthorized, "Unauthorized");

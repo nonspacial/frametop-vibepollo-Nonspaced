@@ -271,6 +271,10 @@ namespace frametop_monitors {
       ++generation_;  // a pending grace (or an end not begun) no longer ends it
       last_end_.reset();
       exit_requested_ = false;
+      if (vr_ && !vr_->for_session && clock_() - vr_received_ > pending_ttl) {
+        log("a VR layout that waited too long for a connect is dropped: another session's");
+        vr_.reset();
+      }
       if (!plan_.empty() || others_off_ || !set_.empty()) apply_locked();
       if (vr_ && vr_in_force_locked()) {
         // A layout that waited for this connect is this session's now, written once the desk
@@ -491,8 +495,9 @@ namespace frametop_monitors {
     }
     ending_.reset();
     ending_why_.clear();
-    vr_written_.reset();
-    if (vr_ && vr_->for_session) vr_.reset();  // one that came since waits for the next connect
+    vr_written_ = false;
+    vr_moved_.clear();  // the desk layout is back: nothing a VR write moved is left
+    if (vr_ && vr_->for_session) vr_.reset();  // one that came since waits for the next connect (pending_ttl)
     publish_locked();
     if (desk_unknown_) {
       desk_unknown_ = false;  // the session it kept from recording is over
@@ -678,7 +683,7 @@ namespace frametop_monitors {
 
   plan_t manager_t::plan_for(const inventory_t &now, std::string *said) const {
     auto plan = others_off_ ? with_others_off(plan_, now) : plan_;
-    if (others_off_ && vr_ && vr_in_force_locked()) {
+    if (vr_ && vr_->real_monitors && vr_in_force_locked()) {
       // A monitor whose panel is hidden (or that has none) is off in the VR layout: the plan
       // agrees, so the two never turn it on and off in turn.
       for (const auto &id : vr_->off) {
@@ -775,29 +780,6 @@ namespace frametop_monitors {
     return platform_.keeps_desk_layout() && desk_.has_value() && live_ && !ending_;
   }
 
-  vr_layout_t manager_t::vr_effective_locked(const inventory_t &now) const {
-    auto out = *vr_;
-    out.real_monitors = others_off_;  // "Let Frametop control ... displays": its plan turns the others off
-    if (out.real_monitors) return out;
-    // The real monitors keep their desk places: the virtual ones keep where they are from the
-    // primary monitor (the centre panel's), its place in the VR layout put on its desk place.
-    out.monitors.clear();
-    out.off.clear();
-    const auto primary = std::find_if(now.monitors.begin(), now.monitors.end(), [](const monitor_t &m) {
-      return m.on && m.primary;
-    });
-    if (primary == now.monitors.end()) return out;
-    const auto at = vr_->monitors.find(primary->id);
-    const auto &place = primary->place;
-    if (at == vr_->monitors.end() || !place.contains("x") || !place["x"].is_number_integer() || !place.contains("y") ||
-        !place["y"].is_number_integer()) {
-      return out;
-    }
-    const int dx = place["x"].get<int>() - at->second.x, dy = place["y"].get<int>() - at->second.y;
-    for (auto &[name, p] : out.virtual_monitors) p.x += dx, p.y += dy;
-    return out;
-  }
-
   bool manager_t::write_vr_locked() {
     if (!vr_ || !vr_in_force_locked()) return true;
     const auto now = platform_.inventory();
@@ -806,23 +788,36 @@ namespace frametop_monitors {
       log(last_error_);
       return false;
     }
-    const auto layout = vr_effective_locked(*now);
     std::vector<target_t> targets;
-    const auto place_at = [&](const monitor_t *m, const vr_point_t &p) {
-      if (!m || !m->on) return;  // off (the plan's, or not there): nothing to place
-      const json place {{"x", p.x}, {"y", p.y}};
-      if (m->place.value("x", json {}) == place["x"] && m->place.value("y", json {}) == place["y"]) return;
-      targets.push_back({m->id, true, std::nullopt, place});
+    std::set<std::string> moved;  // real monitors this places
+    const auto place_at = [&](const monitor_t *m, int x, int y) {
+      if (!m || !m->on) return false;  // off (the plan's, or not there): nothing to place
+      if (m->place.value("x", json {}) == json(x) && m->place.value("y", json {}) == json(y)) return true;
+      targets.push_back({m->id, true, std::nullopt, json {{"x", x}, {"y", y}}});
+      return true;
     };
-    for (const auto &[id, p] : layout.monitors) {
-      if (std::find(layout.off.begin(), layout.off.end(), id) == layout.off.end()) place_at(find(now->monitors, id), p);
-    }
-    for (const auto &[name, p] : layout.virtual_monitors) {
-      // Its output as the host had it when the layout came; one made since is placed by the
-      // composition (vr_layout_in_force).
-      if (const auto output = vr_->outputs.find(name); output != vr_->outputs.end()) {
-        place_at(find(now->virtual_outputs, output->second), p);
+    if (vr_->real_monitors) {
+      for (const auto &[id, p] : vr_->monitors) {
+        if (std::find(vr_->off.begin(), vr_->off.end(), id) == vr_->off.end() && place_at(find(now->monitors, id), p.x, p.y)) {
+          moved.insert(id);
+        }
       }
+    } else {
+      // Frametop doesn't control them (any more): the ones a VR write moved go back to their desk
+      // places, the record's, never one read back.
+      for (const auto &id : vr_moved_) {
+        const auto *was = find(*desk_, id);
+        if (was && was->on && was->place.contains("x") && was->place.contains("y")) {
+          place_at(find(now->monitors, id), was->place["x"].get<int>(), was->place["y"].get<int>());
+        }
+      }
+    }
+    for (const auto &[name, p] : vr_->virtual_monitors) {
+      // The connector its client has now (a reused connector name is another client's then); one
+      // made since is placed by the composition (vr_layout_in_force), by the client's name.
+      const auto client = vr_->clients.find(name);
+      const auto output = client != vr_->clients.end() && host_.client_output ? host_.client_output(client->second) : std::nullopt;
+      if (output) place_at(find(now->virtual_outputs, *output), p.x, p.y);
     }
     if (!targets.empty()) {
       if (const auto error = platform_.apply(targets, *now); !error.empty()) {
@@ -831,35 +826,62 @@ namespace frametop_monitors {
         return false;
       }
       log("wrote the VR layout (" + std::to_string(targets.size()) + " monitors moved" +
-          (layout.real_monitors ? "" : "; the real monitors keep their desk places") + ")");
+          (vr_->real_monitors ? "" : "; the real monitors keep their desk places") + ")");
     }
-    vr_written_ = layout;
+    if (vr_->real_monitors) {
+      vr_moved_.insert(moved.begin(), moved.end());
+    } else {
+      vr_moved_.clear();
+    }
+    vr_written_ = true;
     return true;
   }
 
-  std::string manager_t::set_vr_layout(vr_layout_t layout) {
+  void manager_t::set_clock(std::function<std::chrono::steady_clock::time_point()> clock) {
+    std::lock_guard lock {mutex_};
+    clock_ = std::move(clock);
+  }
+
+  std::string manager_t::set_vr_layout(vr_layout_t layout, vr_taken_e *taken) {
     if (!platform_.keeps_desk_layout()) return "Frametop's VR layout is for KDE Plasma (this host keeps no desk layout)";
     std::lock_guard lock {mutex_};
     load_locked();
-    layout.for_session = vr_in_force_locked();
-    layout.real_monitors = false;  // decided as it's written (others_off_)
-    vr_ = std::move(layout);
-    if (!vr_in_force_locked()) {
-      log("Frametop's VR layout is kept: it's written at the next connect, once the desk layout is recorded");
+    if (layout.seq && vr_seq_ && *layout.seq <= *vr_seq_) {
+      // An older send that landed after a newer one: the newer one stands.
+      if (taken) *taken = vr_taken_e::stale;
       return {};
     }
-    if (holders_ > 0 && others_off_) apply_locked();  // the monitors it has off, through the plan
-    if (!write_vr_locked()) return "the VR layout couldn't be written: " + last_error_;
+    if (!vr_in_force_locked()) {
+      // No session, or its end under way: for the next connect, which records the desk first.
+      layout.for_session = false;
+      vr_ = std::move(layout);
+      vr_received_ = clock_();
+      vr_written_ = false;
+      if (vr_->seq) vr_seq_ = vr_->seq;
+      log("Frametop's VR layout is kept: it's written at the next connect, once the desk layout is recorded");
+      if (taken) *taken = vr_taken_e::pending;
+      return {};
+    }
+    layout.for_session = true;
+    auto previous = std::exchange(vr_, std::move(layout));
+    if (holders_ > 0) apply_locked();  // the monitors it has off (or no longer), through the plan
+    if (!write_vr_locked()) {
+      const auto why = "the VR layout couldn't be written: " + last_error_;
+      // Refused, so it never happens later (a connect, the composition): the one before stands.
+      vr_ = std::move(previous);
+      vr_written_ = false;
+      if (holders_ > 0) apply_locked();
+      return why;
+    }
+    if (vr_->seq) vr_seq_ = vr_->seq;
+    if (taken) *taken = vr_taken_e::written;
     return {};
   }
 
   std::optional<vr_layout_t> manager_t::vr_layout_in_force() const {
     std::lock_guard lock {mutex_};
     if (!vr_ || !vr_in_force_locked()) return std::nullopt;
-    if (vr_written_) return vr_written_;
-    // Not written yet (the monitors weren't readable): its places as they'd be.
-    const auto now = platform_.inventory();
-    return now ? std::optional<vr_layout_t> {vr_effective_locked(*now)} : std::nullopt;
+    return vr_;
   }
 
   json manager_t::desk_restore_state() const {
@@ -918,7 +940,7 @@ namespace frametop_monitors {
             {"others_off", others_off_},
             {"streams", holders_},
             {"vr_layout", desk_.has_value()},
-            {"vr_layout_written", vr_written_.has_value() && vr_in_force_locked()},
+            {"vr_layout_written", vr_written_ && vr_in_force_locked()},
             {"vr_layout_waiting", vr_.has_value() && !vr_in_force_locked()},
             {"desk_restore", desk_restore_state()},
             {"applies", holders_ > 0 || !set_.empty()},

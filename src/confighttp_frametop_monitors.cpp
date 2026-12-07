@@ -38,9 +38,9 @@ namespace confighttp {
     send_response(response, frametop_monitors::service::state());
   }
 
-  // Body: {"monitors": {"<id>": {"x", "y"}}, "virtual": {"<client name>": {"x", "y"}}, "off": ["<id>"]},
-  // Frametop's VR layout in KDE's logical units (frametop_vr_layout.h), written as given while it's
-  // in force, else kept for the next connect. Authorised as the plan is (frametop_monitors::scope_path):
+  // Body: {"real_monitors": bool, "monitors": {"<id>": {"x", "y"}}, "virtual": {"<client name>": {"x", "y"}},
+  // "off": ["<id>"], "seq": n}, Frametop's VR layout in KDE's logical units (frametop_vr_layout.h),
+  // written as given while it's in force, else kept for the next connect. Authorised as the plan is (frametop_monitors::scope_path):
   // the token Frametop already has. Answers the state after it.
   void postFrametopLayout(resp_https_t response, req_https_t request) {
     if (!check_content_type(response, request, "application/json") || !authenticate(response, request)) return;
@@ -48,9 +48,12 @@ namespace confighttp {
     ss << request->content.rdbuf();
     const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
     if (!body.is_object()) return bad_request(response, request, "the body must be a JSON object");
-    if (const auto error = frametop_monitors::service::set_vr_layout(body); !error.empty()) {
-      return bad_request(response, request, error);
+    std::string taken;
+    if (const auto error = frametop_monitors::service::set_vr_layout(body, &taken); !error.empty()) {
+      return bad_request(response, request, error);  // not kept: it won't happen later
     }
-    send_response(response, frametop_monitors::service::state());
+    auto out = frametop_monitors::service::state();
+    out["layout"] = taken;  // written, pending (for the next connect) or stale (an older one)
+    send_response(response, out);
   }
 }  // namespace confighttp

@@ -7458,7 +7458,7 @@ launch_session->exact_target_hold.reset();
       for (const auto &[name, uuid] : frametop) {
         const auto output = platf::linux_private_display::output_for_client(uuid);
         const auto retained = platf::linux_private_display::retained_client_scale(uuid);
-        clients[name] = {{"output", output ? nlohmann::json(*output) : nlohmann::json(nullptr)},
+        clients[name] = {{"uuid", uuid}, {"output", output ? nlohmann::json(*output) : nlohmann::json(nullptr)},
                          {"retained_scale", retained ? nlohmann::json(*retained) : nlohmann::json(nullptr)}};
       }
   #endif
@@ -7512,6 +7512,14 @@ launch_session->exact_target_hold.reset();
       .retired = frametop_outputs_retired,
       .retire_outputs = retire_frametop_outputs,
       .frametop_clients = frametop_clients,
+      .client_output = [](const std::string &uuid) -> std::optional<std::string> {
+  #ifdef __linux__
+        return platf::linux_private_display::output_for_client(uuid);
+  #else
+        (void) uuid;
+        return std::nullopt;
+  #endif
+      },
     });
   }
 

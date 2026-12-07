@@ -52,7 +52,6 @@
 #include "confighttp.h"
 #include "crypto.h"
 #include "file_handler.h"
-#include "frametop_vr_layout.h"
 #include "globals.h"
 #include "http_auth.h"
 #include "httpcommon.h"
@@ -1076,8 +1075,7 @@ namespace confighttp {
         auth_header = "Session " + token;
       }
     }
-    // Frametop's layout route is authorised as its monitors plan is: the token it already has.
-    return check_auth(address, auth_header, frametop_monitors::scope_path(request->path), request->method);
+    return check_auth(address, auth_header, request->path, request->method);
   }
 
   /**

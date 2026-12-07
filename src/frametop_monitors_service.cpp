@@ -113,6 +113,10 @@ namespace frametop_monitors::service {
             const auto hooks = current_host();
             return !hooks.retire_outputs || hooks.retire_outputs(still_wanted, outputs);
           };
+          host.client_output = [](const std::string &uuid) -> std::optional<std::string> {
+            const auto hooks = current_host();
+            return hooks.client_output ? hooks.client_output(uuid) : std::nullopt;
+          };
           s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }
         return s;
@@ -199,22 +203,28 @@ namespace frametop_monitors::service {
     return manager->set_plan(body);
   }
 
-  std::string set_vr_layout(const nlohmann::json &body) {
+  std::string set_vr_layout(const nlohmann::json &body, std::string *taken) {
     auto *manager = instance()->manager.get();
     if (!manager) return "This host can't turn its monitors on or off.";
     std::string error;
     auto layout = vr_layout_from_json(body, &error);
     if (!layout) return error;
-    // Each virtual monitor's output, without the manager's lock (the host takes its own).
+    // Each virtual monitor's paired client, without the manager's lock (the pairing list's own);
+    // the connector it has is looked up at each write.
     if (const auto hooks = current_host(); hooks.frametop_clients && !layout->virtual_monitors.empty()) {
       const auto clients = hooks.frametop_clients().value("clients", nlohmann::json::object());
       for (const auto &[name, p] : layout->virtual_monitors) {
-        if (clients.contains(name) && clients[name].value("output", nlohmann::json {}).is_string()) {
-          layout->outputs[name] = clients[name]["output"].get<std::string>();
+        if (clients.contains(name) && clients[name].value("uuid", nlohmann::json {}).is_string()) {
+          layout->clients[name] = clients[name]["uuid"].get<std::string>();
         }
       }
     }
-    return manager->set_vr_layout(std::move(*layout));
+    manager_t::vr_taken_e how = manager_t::vr_taken_e::written;
+    error = manager->set_vr_layout(std::move(*layout), &how);
+    if (error.empty() && taken) {
+      *taken = how == manager_t::vr_taken_e::written ? "written" : how == manager_t::vr_taken_e::pending ? "pending" : "stale";
+    }
+    return error;
   }
 
   std::vector<remote_display_topology::node_t> composed_with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes) {

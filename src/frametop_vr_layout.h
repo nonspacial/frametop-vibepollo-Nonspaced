@@ -7,13 +7,14 @@
  *
  * Frametop sends it on POST /api/frametop/layout, beside the monitors plan's route, with the same
  * token: a token that may POST the plan may POST the layout (scope_path).
- *   {"monitors": {"HDMI-A-1": {"x": 1920, "y": 1271}, ...},   real monitors, by id (KScreen's output name)
+ *   {"real_monitors": true,                                     Frametop controls them ("Let Frametop control ... displays")
+ *    "monitors": {"HDMI-A-1": {"x": 1920, "y": 1271}, ...},     real monitors, by id (KScreen's output name)
  *    "virtual":  {"frametop-pc-2": {"x": 4992, "y": 1499}, ...},  Frametop's virtual monitors, by client name
- *    "off": ["DP-2", ...]}                                       real monitors off in the VR layout
- * Positions are absolute, in KDE's logical units, written as given. Real monitors (their places and
- * the off list) are taken only while Frametop controls them ("Let Frametop control ... displays":
- * its plan with others_off); otherwise they keep their desk layout places and only the virtual
- * monitors follow.
+ *    "off": ["DP-2", ...],                                       real monitors off in the VR layout
+ *    "seq": 1765...}                                             optional: an older one than the last is ignored
+ * Positions are absolute final places in KDE's logical units, written as given. `monitors` and `off`
+ * are taken only with real_monitors true (absent: false); without it the real monitors stay where
+ * they are and Frametop has placed its virtual monitors against them.
  */
 #pragma once
 
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -40,11 +42,13 @@ namespace frametop_monitors {
     std::map<std::string, vr_point_t> monitors;  ///< real monitors, by id
     std::map<std::string, vr_point_t> virtual_monitors;  ///< Frametop's virtual monitors, by client name
     std::vector<std::string> off;  ///< real monitors off in the VR layout
-    /// Taken for real monitors too: Frametop controls them (its plan's others_off when it came).
+    /// Frametop controls the real monitors: `monitors` and `off` are taken (else ignored).
     bool real_monitors = false;
-    /// The client name's output, as the host had them when it came (none yet: the composition
-    /// places it when its Remote Monitor starts).
-    std::map<std::string, std::string> outputs;
+    /// Its sender's sequence number (none: not numbered); one older than the last taken is stale.
+    std::optional<std::uint64_t> seq;
+    /// Each virtual monitor's paired client, by client name (its uuid; looked up as it comes, the
+    /// output it has is looked up at each write).
+    std::map<std::string, std::string> clients;
     /// It came during a session (or a connect took it on): that session's end forgets it. One that
     /// came between sessions waits for the next connect.
     bool for_session = false;
@@ -100,6 +104,20 @@ namespace frametop_monitors {
       return std::nullopt;
     }
     vr_layout_t out;
+    if (body.contains("real_monitors")) {
+      if (!body["real_monitors"].is_boolean()) {
+        if (error) *error = "real_monitors is true or false";
+        return std::nullopt;
+      }
+      out.real_monitors = body["real_monitors"].get<bool>();
+    }
+    if (body.contains("seq")) {
+      if (!body["seq"].is_number_unsigned()) {
+        if (error) *error = "seq is a whole number";
+        return std::nullopt;
+      }
+      out.seq = body["seq"].get<std::uint64_t>();
+    }
     if (body.contains("monitors") && !vr_layout_detail::points(body["monitors"], "monitors", out.monitors, error)) return std::nullopt;
     if (body.contains("virtual") && !vr_layout_detail::points(body["virtual"], "virtual", out.virtual_monitors, error)) return std::nullopt;
     if (body.contains("off")) {
@@ -125,9 +143,9 @@ namespace frametop_monitors {
   }
 
   /// The Remote Monitor composition with the VR layout in force: each node it places goes where
-  /// it says, as given (a real monitor only while Frametop controls them, and one off in it is
-  /// left out, so the writer turns it off); a client node by its label, the client's name. The
-  /// rest keep their composed places. `layout` nullopt: as composed.
+  /// it says, as given (a real monitor only with real_monitors, and one off in it is left out, so
+  /// the writer turns it off); a client node by its label, the client's name, at composing time.
+  /// The rest keep their composed places. `layout` nullopt: as composed.
   inline std::vector<remote_display_topology::node_t> with_vr_layout(const std::vector<remote_display_topology::node_t> &nodes,
                                                                      const std::optional<vr_layout_t> &layout) {
     if (!layout) return nodes;
