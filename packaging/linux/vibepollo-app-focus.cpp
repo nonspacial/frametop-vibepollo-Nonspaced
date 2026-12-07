@@ -182,10 +182,11 @@ namespace {
     } else {
       return 2;
     }
-    kwin_focus kwin(2000, kw::script_answer);
+    // Three KWin calls and the wait for the answer, within the host's 5 s for the whole run.
+    kwin_focus kwin(800, kw::script_answer);
     const auto answer = kwin.run([&](const std::string &destination) {
       return kw::script(moves, destination);
-    }, 2000);
+    }, 1500);
     if (!answer.is_object()) return 1;
     std::cout << answer.dump() << '\n';
     return 0;

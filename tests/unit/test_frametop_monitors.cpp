@@ -2816,6 +2816,64 @@ TEST_F(FrametopWindowReturn, WindowsThatCantBeReadLeaveTheDeskLayoutAsItWas) {
   EXPECT_TRUE(platform.moved.empty());
 }
 
+TEST_F(FrametopWindowReturn, TheyGoBackWhileKScreenDoesntAnswerAfterTheDeskWrite) {
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  platform.side_effect = [this] {
+    platform.slow_reads = 1000;  // KScreen's query timing out from the desk write on
+  };
+  end(lease);
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "KWin is asked all the same; its script checks the output";
+}
+
+TEST_F(FrametopWindowReturn, AWindowKWinMovesWhenItsVirtualMonitorGoesStillGoesBack) {
+  // Another panel's stream ends mid-session and its virtual monitor goes: KWin, not the user, moves
+  // the window KWin had put there.
+  platform.evacuate_to = "Virtual-1";
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "Virtual-1");
+  platform.turn_off("Virtual-1");
+  ASSERT_EQ(platform.window("w1").output, "A");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+}
+
+TEST_F(FrametopWindowReturn, AWindowMovedByHandWhileTheEndRetriesIsLeftToo) {
+  virtual_monitor("Virtual-1");
+  keeps_connector = true;  // Linux's last output: retired by name, which fails for now
+  retire_ok = false;
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  end(lease);
+  ASSERT_TRUE(platform.get("B").on) << "the desk layout is written before the retire, which retries";
+  platform.window("w1") = win("w1", "A", 500, 500);  // its user moves it meanwhile
+  retire_ok = true;
+  timers.run_all();
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+  EXPECT_TRUE(at("w1", win("w1", "A", 500, 500)));
+}
+
+TEST_F(FrametopWindowReturn, AShutdownPutsThemBackWithTheDeskLayout) {
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  manager.shut_down();
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+}
+
 TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {
   // The PC test of #25: DP-2 has no panel, so it's off in the VR layout and KWin moves its window
   // onto HDMI-A-1; Frametop lets go at headset off ("Disconnect Monitor"), and it's back on DP-2.

@@ -350,24 +350,18 @@ namespace {
     }
   };
 
-  struct runner_ref_t: kscreen::windows_link_t {
-    fake_runner_t &runner;
-
-    explicit runner_ref_t(fake_runner_t &r):
-        runner {r} {}
-
-    std::optional<json> run(const std::vector<std::string> &arguments) override {
-      return runner.run(arguments);
-    }
-  };
-
-  kscreen::platform_t kde(fake_runner_t &runner) {
-    return kscreen::platform_t(nullptr, never_virtual, std::make_unique<runner_ref_t>(runner));
+  // The platform with a fake runner; *runner stays the platform's.
+  kscreen::platform_t kde(fake_runner_t **runner) {
+    auto owned = std::make_unique<fake_runner_t>();
+    *runner = owned.get();
+    return kscreen::platform_t(nullptr, never_virtual, std::move(owned));
   }
 }  // namespace
 
 TEST(FrametopKWinWindows, TheWindowsAreReadFromTheScriptsAnswer) {
-  fake_runner_t runner;
+  fake_runner_t *r = nullptr;
+  auto platform = kde(&r);
+  auto &runner = *r;
   runner.answer = [](const std::vector<std::string> &) {
     return json {{"windows", {{{"id", id1}, {"output", "DP-2"}, {"x", 200}, {"y", 100}, {"width", 1000}, {"height", 700}},
                               {{"id", "not-an-id"}, {"output", "DP-2"}, {"x", 0}, {"y", 0}, {"width", 10}, {"height", 10}},
@@ -375,7 +369,6 @@ TEST(FrametopKWinWindows, TheWindowsAreReadFromTheScriptsAnswer) {
                  {"moved", json::array()},
                  {"skipped", json::array()}};
   };
-  auto platform = kde(runner);
   const auto windows = platform.windows();
   ASSERT_TRUE(windows);
   ASSERT_EQ(windows->size(), 1u) << "a window without a KWin id or without a size is left out";
@@ -416,12 +409,17 @@ TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
 }
 
 TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
-  fake_runner_t runner;
-  runner.answer = [](const std::vector<std::string> &arguments) {
-    json moved = json::array();
-    for (std::size_t i = 1; i < arguments.size(); ++i) moved.push_back(arguments[i].substr(0, 38));
-    if (arguments.size() < 10) moved.erase(moved.begin());  // the last run: one wasn't where it was read
-    return json {{"windows", json::array()}, {"moved", moved}, {"skipped", json::array()}};
+  fake_runner_t *r = nullptr;
+  auto platform = kde(&r);
+  auto &runner = *r;
+  const std::string not_where_read = "{00000027-0000-4000-8000-000000000000}";  // window 39
+  runner.answer = [&](const std::vector<std::string> &arguments) {
+    json moved = json::array(), skipped = json::array();
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+      const auto id = arguments[i].substr(0, 38);
+      (id == not_where_read ? skipped : moved).push_back(id);
+    }
+    return json {{"windows", json::array()}, {"moved", moved}, {"skipped", skipped}};
   };
   std::vector<window_move_t> moves;
   for (int i = 0; i < 40; ++i) {
@@ -430,7 +428,6 @@ TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
     moves.push_back({{id, "HDMI-A-1", i, 0, 100, 100}, {id, "DP-2", 0, i, 100, 100}});
   }
   moves.push_back({{id1, "HDMI-A-1", 0, 0, 100, 100}, {id1, "DP;2", 0, 0, 100, 100}});  // never sent
-  auto platform = kde(runner);
   const auto error = platform.move_windows(moves);
   ASSERT_EQ(runner.asked.size(), 2u);
   EXPECT_EQ(runner.asked[0].size(), 33u);

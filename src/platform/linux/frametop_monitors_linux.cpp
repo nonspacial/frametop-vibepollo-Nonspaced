@@ -34,7 +34,7 @@ namespace platf {
     // The answer of `program` (the session broker's exec, or a helper in the user's own session) to
     // one request, within 5 s.
     linux_private_display::helper_process::result_t run_helper(const char *program, const std::vector<std::string> &arguments,
-                                                               bool machine) {
+                                                               bool brokered) {
       std::vector<const gchar *> argv {program};
       for (const auto &a : arguments) argv.push_back(a.c_str());
       argv.push_back(nullptr);
@@ -49,7 +49,7 @@ namespace platf {
         return result;
       }
       auto result = linux_private_display::helper_process::communicate_until(
-        process, std::chrono::steady_clock::now() + std::chrono::seconds {5}, machine);
+        process, std::chrono::steady_clock::now() + std::chrono::seconds {5}, brokered);
       g_object_unref(process);
       return result;
     }

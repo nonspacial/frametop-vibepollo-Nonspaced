@@ -1,13 +1,14 @@
 /**
  * @file src/frametop_window_return.h
  * @brief Frametop on KDE Plasma: the windows KWin moves off a monitor the VR layout turns off,
- *        put back on it when the desk layout returns (nonspacial/frametop-Nonspaced#25).
+ *        put back on it when the desk layout returns.
  *
  * The manager (frametop_monitors.h) asks the desktop for its windows around each of its own writes
  * while a Frametop session is live. Before a write that turns a monitor off, each window on it is
  * recorded where it is (its home). After the write, once it has settled, where KWin left each
  * recorded window is noted (where it was placed). Before the next write, a recorded window that is
- * no longer where it was placed was moved by its user, and is let go: it stays where they put it.
+ * no longer where it was placed was moved by its user, and is let go: it stays where they put it;
+ * unless the output it was placed on has gone, when KWin moved it again.
  * When the desk layout is back, every recorded window still there goes home, unless its monitor
  * isn't back.
  *
@@ -57,21 +58,27 @@ namespace frametop_monitors {
   /// The record of the windows a session's writes moved off their monitors (see above).
   class window_return_t {
   public:
-    /// Before one of the manager's writes (or a session's end): `now` the windows as they are,
-    /// `going_off` the monitors the write turns off. A recorded window gone, or moved since the
-    /// last write left it, is let go; each window on a monitor going off is recorded, unless it is
-    /// already (its home is where it was before the first write that moved it).
-    void before_write(const std::vector<window_t> &now, const std::set<std::string> &going_off) {
+    /// Before one of the manager's writes (or a step of a session's end): `now` the windows as
+    /// they are, `going_off` the monitors the write turns off, `outputs_on` the outputs on now
+    /// (nullopt: not known). A recorded window gone, or moved since the last write left it, is let
+    /// go, unless the output it was left on isn't on any more (KWin moved it off that one); each
+    /// window on a monitor going off is recorded, unless it is already (its home is where it was
+    /// before the first write that moved it).
+    void before_write(const std::vector<window_t> &now, const std::set<std::string> &going_off,
+                      const std::optional<std::set<std::string>> &outputs_on = std::nullopt) {
       for (auto it = tracked_.begin(); it != tracked_.end();) {
         const auto *w = find(now, it->first);
+        const auto &placed = it->second.placed;
         // Where the last write left it unknown (the windows couldn't be read then): it can't be
         // told, so it's kept.
-        const bool moved_by_user = w && it->second.placed && !same_place(*w, *it->second.placed);
-        if (!w || moved_by_user) {
+        const bool moved = w && placed && !same_place(*w, *placed);
+        const bool by_kwin = moved && outputs_on && !outputs_on->contains(placed->output);
+        if (!w || (moved && !by_kwin)) {
           it = tracked_.erase(it);
-        } else {
-          ++it;
+          continue;
         }
+        if (by_kwin) it->second.placed = *w;
+        ++it;
       }
       for (const auto &w : now) {
         if (going_off.contains(w.output) && !tracked_.contains(w.id)) tracked_[w.id] = {w, std::nullopt};

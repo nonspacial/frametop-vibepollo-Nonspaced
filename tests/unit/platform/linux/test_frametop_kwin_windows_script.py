@@ -13,7 +13,7 @@ const body = BODY;
 // A stand-in for KWin 6: outputs with a geometry; windows whose frameGeometry reads as a copy and
 // whose output follows where they are put; sendClientToScreen fits a window to an output.
 function output(name, x, y, width, height) { return {name, geometry: {x, y, width, height}}; }
-function workspaceOf(outputs, windows, options = {}) {
+function workspaceOf(outputs, windows) {
   return {
     screens: outputs,
     windowList: () => windows,

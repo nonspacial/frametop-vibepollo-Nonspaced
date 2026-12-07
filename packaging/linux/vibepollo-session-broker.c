@@ -1291,15 +1291,16 @@ static bool managed_focus_arguments_are_safe(int argc, char **argv) {
 }
 
 /* Frametop's desk layout on KDE: KWin's windows listed ("list"), or moved back
- * to their monitors ("move" and one word per window, at most 32). A word is a
+ * to their monitors ("move" and one word per window, at most
+ * VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES). A word is a
  * window id, connector names and integers; the worker parses it again and its
  * KWin script gets it as JSON data, never as code. */
 static bool kwin_windows_arguments_are_safe(int argc, char **argv) {
   if (argc == 3) return !strcmp(argv[2], "list");
-  if (argc < 4 || argc > 3 + 32 || strcmp(argv[2], "move")) return false;
+  if (argc < 4 || argc > 3 + VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES || strcmp(argv[2], "move")) return false;
   for (int i = 3; i < argc; ++i) {
     const size_t length = strlen(argv[i]);
-    if (!length || length > 256) return false;
+    if (!length || length > VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_WORD) return false;
     for (size_t j = 0; j < length; ++j) {
       const unsigned char c = (unsigned char) argv[i][j];
       if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -1649,7 +1650,7 @@ static int execute_request(int argc, char **argv,
     }
     case KWIN_WINDOWS: {
       // As the foreground query: the script is written in the desktop's runtime directory.
-      char *arguments[3 + 32 + 1];
+      char *arguments[3 + VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES + 1];
       size_t count = 0;
       arguments[count++] = "/usr/libexec/vibeshine/vibepollo-app-focus";
       arguments[count++] = "--kwin-windows";

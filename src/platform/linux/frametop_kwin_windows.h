@@ -12,6 +12,7 @@
  */
 #pragma once
 
+#include "packaging/linux/vibepollo-session-protocol.h"
 #include "src/frametop_window_return.h"
 
 #include <algorithm>
@@ -27,8 +28,10 @@ namespace frametop_kwin_windows {
   using frametop_monitors::window_move_t;
   using frametop_monitors::window_t;
 
-  /// At most this many moves go in one run (the broker's argument list is bounded).
-  inline constexpr std::size_t max_moves = 32;
+  /// At most this many moves go in one run, each word at most max_word long (the broker's
+  /// argument list is bounded, and it checks both).
+  inline constexpr std::size_t max_moves = VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES;
+  inline constexpr std::size_t max_word = VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_WORD;
   /// Coordinates and sizes are within this, either way (KDE's logical units).
   inline constexpr int max_coordinate = 1 << 20;
 
@@ -72,7 +75,7 @@ namespace frametop_kwin_windows {
 
   /// The move an argument carries, or nullopt for anything else.
   inline std::optional<window_move_t> parse_move(std::string_view argument) {
-    if (argument.size() > 256) return std::nullopt;
+    if (argument.size() > max_word) return std::nullopt;
     std::vector<std::string_view> parts;
     while (true) {
       const auto bar = argument.find('|');

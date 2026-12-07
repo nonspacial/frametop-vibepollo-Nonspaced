@@ -18,6 +18,10 @@
 #define VIBEPOLLO_SESSION_COMPLETION_UNKNOWN 125
 /* KScreen requests are cancelled and reaped by the broker before reporting exit. */
 #define VIBEPOLLO_SESSION_DISPLAY_TIMEOUT_MS UINT64_C(5000)
+/* Frametop's KWin window moves ("kwin-windows move"): at most this many words
+ * to a request, each at most this long (src/platform/linux/frametop_kwin_windows.h). */
+#define VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_MOVES 32
+#define VIBEPOLLO_SESSION_KWIN_WINDOWS_MAX_WORD 256
 
 enum vibepollo_session_message_type {
   VIBEPOLLO_SESSION_REQUEST = 1,

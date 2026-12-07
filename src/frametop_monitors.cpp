@@ -323,7 +323,8 @@ namespace frametop_monitors {
     const bool ended = !live_ && !ending_;
     live_ = false;
     if (desk_) {
-      (void) write_desk_locked(ended ? desk_write_e::end : desk_write_e::keep_record);
+      windows_check_locked();
+      if (write_desk_locked(ended ? desk_write_e::end : desk_write_e::keep_record)) return_windows_locked();
     } else {
       restore_all_locked();
     }
@@ -425,10 +426,10 @@ namespace frametop_monitors {
         return;
       }
       live_ = false;
-      if (!ending_) {
-        ending_.emplace();
-        windows_check_locked();
-      }
+      if (!ending_) ending_.emplace();
+      // Each try's own steps move the windows; a move by hand before it (or between tries) doesn't
+      // go back.
+      windows_check_locked();
       ending = *ending_;
     }
     // Each host step runs without this lock (a stream's teardown takes it while it holds the
@@ -1046,6 +1047,19 @@ namespace frametop_monitors {
     return out;
   }
 
+  namespace {
+    // The outputs on in `now`, the real monitors and the virtual ones.
+    std::set<std::string> outputs_on(const inventory_t &now) {
+      std::set<std::string> on;
+      for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
+        for (const auto &m : *list) {
+          if (m.on) on.insert(m.id);
+        }
+      }
+      return on;
+    }
+  }  // namespace
+
   void manager_t::windows_before_locked(const std::vector<target_t> &targets, const inventory_t &now) {
     if (!vr_in_force_locked()) return;
     std::set<std::string> going_off;
@@ -1063,7 +1077,7 @@ namespace frametop_monitors {
       return;
     }
     const auto before = windows_.size();
-    windows_.before_write(*windows, going_off);
+    windows_.before_write(*windows, going_off, outputs_on(now));
     if (windows_.size() != before) log(std::to_string(windows_.size()) + " windows to put back on their monitors with the desk layout");
   }
 
@@ -1075,7 +1089,9 @@ namespace frametop_monitors {
   void manager_t::windows_check_locked() {
     if (windows_.empty()) return;
     if (const auto windows = platform_.windows()) {
-      windows_.before_write(*windows, {});
+      const auto now = platform_.inventory();
+      windows_.before_write(*windows, {}, now ? std::optional {outputs_on(*now)} : std::nullopt);
+      windows_.after_write(windows);  // where the next check (a retry) compares from
     } else {
       log("couldn't read the windows as Frametop's session ends: a move by hand since the last write can't be told");
     }
@@ -1092,11 +1108,16 @@ namespace frametop_monitors {
         return !m || m->on;
       });
     });
-    std::set<std::string> on;
+    // KScreen not answering all that while: every home is tried, and KWin's script skips a window
+    // whose output isn't there.
+    auto on = homes;
     if (now) {
+      on.clear();
       for (const auto &m : now->monitors) {
         if (m.on) on.insert(m.id);
       }
+    } else {
+      log("KScreen didn't answer after the desk layout was written: the windows go back all the same");
     }
     const auto windows = platform_.windows();
     if (!windows) {
