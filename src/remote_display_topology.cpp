@@ -2,6 +2,7 @@
 #include "display_target_lease.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <unordered_set>
 
@@ -298,7 +299,7 @@ namespace remote_display_topology {
       }
     }
     std::vector<std::string> ignored;
-    return callbacks_.apply_composed_topology(compose_locked(ignored));
+    return callbacks_.apply_composed_topology(compose_for_apply_locked(ignored));
   }
 
   bool coordinator_t::rollback_normal_game_identity(const std::string &client_uuid, const std::uint64_t token) {
@@ -388,7 +389,7 @@ namespace remote_display_topology {
     }
     if (callbacks_.apply_composed_topology) {
       std::vector<std::string> ignored;
-      if (!callbacks_.apply_composed_topology(compose_locked(ignored))) {
+      if (!callbacks_.apply_composed_topology(compose_for_apply_locked(ignored))) {
         clients_ = std::move(retained_clients);
         shutdown_pending_ = true;
         return;
@@ -506,7 +507,7 @@ namespace remote_display_topology {
     // compositor with zero outputs and force a physical-link retrain.
     if (callbacks_.apply_composed_topology) {
       std::vector<std::string> ignored;
-      if (!callbacks_.apply_composed_topology(compose_locked(ignored))) {
+      if (!callbacks_.apply_composed_topology(compose_for_apply_locked(ignored))) {
         state.normal_game = true;
         state.normal_requested_mode = requested_mode;
         state.normal_game_token = token;
@@ -523,7 +524,7 @@ namespace remote_display_topology {
       state.normal_requested_mode = requested_mode;
       state.normal_game_token = token;
       std::vector<std::string> ignored;
-      (void) callbacks_.apply_composed_topology(compose_locked(ignored));
+      (void) callbacks_.apply_composed_topology(compose_for_apply_locked(ignored));
       return;
     }
     clients_.erase(client_uuid);
@@ -667,7 +668,7 @@ namespace remote_display_topology {
     resolve_effective_mode_locked(client_uuid, state);
     state.lifecycle = lifecycle_e::applying;
     std::vector<std::string> warnings;
-    const auto composed = compose_locked(warnings);
+    const auto composed = compose_for_apply_locked(warnings);
     if (!callbacks_.apply_composed_topology(composed)) {
       state.lifecycle = lifecycle_e::retryable;
       state.warning = "The composed display topology did not apply; existing owners and their displays were retained.";
@@ -750,7 +751,7 @@ namespace remote_display_topology {
     });
     if (!remaining) return;
     std::vector<std::string> ignored;
-    (void) callbacks_.apply_composed_topology(compose_locked(ignored));
+    (void) callbacks_.apply_composed_topology(compose_for_apply_locked(ignored));
   }
 
   void coordinator_t::release_locked(const std::string &client_uuid, client_state_t &state, const std::string &reason) {
@@ -819,7 +820,7 @@ namespace remote_display_topology {
     // must not keep the caller's screen connected.
     if (callbacks_.apply_composed_topology) {
       std::vector<std::string> ignored;
-      const bool applied = callbacks_.apply_composed_topology(compose_locked(ignored));
+      const bool applied = callbacks_.apply_composed_topology(compose_for_apply_locked(ignored));
       if (!applied) {
         physical_restore_pending_ = true;
       }
@@ -857,7 +858,7 @@ namespace remote_display_topology {
       resolve_effective_mode_locked(client_uuid, state);
       if (!callbacks_.terminate_owned_display && callbacks_.apply_composed_topology) {
         std::vector<std::string> ignored;
-        (void) callbacks_.apply_composed_topology(compose_locked(ignored));
+        (void) callbacks_.apply_composed_topology(compose_for_apply_locked(ignored));
       }
       return;
     }
@@ -890,6 +891,25 @@ namespace remote_display_topology {
     if (callbacks_.resolve_mode) callbacks_.resolve_mode(client_uuid, state.effective_mode);
   }
 
+  std::vector<node_t> coordinator_t::compose_for_apply_locked(std::vector<std::string> &warnings) {
+    if (callbacks_.resolve_layout_scales) {
+      std::vector<std::pair<std::string, mode_t>> requests;
+      for (const auto &[uuid, state] : clients_) {
+        if (state.remote_monitor || state.normal_game) requests.emplace_back(uuid, state.effective_mode);
+      }
+      if (!requests.empty()) {
+        const auto scales = callbacks_.resolve_layout_scales(requests);
+        for (const auto &[uuid, _] : requests) {
+          const auto scale = scales.find(uuid);
+          if (scale != scales.end() && std::isfinite(scale->second) && scale->second > 0.0) {
+            clients_.at(uuid).layout_scale = scale->second;
+          }
+        }
+      }
+    }
+    return compose_locked(warnings);
+  }
+
   std::vector<node_t> coordinator_t::compose_locked(std::vector<std::string> &warnings) const {
     auto nodes = physical_baseline_;
     int rightmost = 0;
@@ -919,6 +939,11 @@ namespace remote_display_topology {
         .configured_mode = state_it->second.effective_mode,
         .last_requested_mode = state_it->second.effective_mode,
       };
+      if (const auto scale = state_it->second.layout_scale) {
+        node.scale = scale;
+        node.layout_width = static_cast<int>(std::lround(node.configured_mode.width / *scale));
+        node.layout_height = static_cast<int>(std::lround(node.configured_mode.height / *scale));
+      }
       const auto append_right = [&](const std::string &warning) {
         node.x = rightmost;
         rightmost += layout_width(node);
@@ -975,7 +1000,8 @@ namespace remote_display_topology {
     nlohmann::json result {{"status", true}, {"version", layout_version}, {"layout", layout_}, {"capacity", {{"max", client_identity_capacity_locked()}, {"used", clients_.size()}}}, {"warnings", warnings}, {"nodes", nlohmann::json::array()}, {"clients", paired_clients}};
     for (const auto &node : nodes) {
       const auto mode = effective_mode(node);
-      result["nodes"].push_back({{"id", node.id}, {"label", node.label}, {"kind", node.physical ? "physical" : "client"}, {"active", node.active}, {"primary", node.primary}, {"desired_position", {{"x", node.x}, {"y", node.y}}}, {"current_position", {{"x", node.x}, {"y", node.y}}}, {"mode", {{"width", mode.width}, {"height", mode.height}, {"refresh_hz", mode.refresh_hz}, {"hdr", mode.hdr}}}});
+      // Positions are desktop (logical) units, so the footprint is too; mode stays native.
+      result["nodes"].push_back({{"id", node.id}, {"label", node.label}, {"kind", node.physical ? "physical" : "client"}, {"active", node.active}, {"primary", node.primary}, {"desired_position", {{"x", node.x}, {"y", node.y}}}, {"current_position", {{"x", node.x}, {"y", node.y}}}, {"layout_size", {{"width", layout_width(node)}, {"height", layout_height(node)}}}, {"mode", {{"width", mode.width}, {"height", mode.height}, {"refresh_hz", mode.refresh_hz}, {"hdr", mode.hdr}}}});
     }
     for (const auto &[uuid, state] : clients_) result["runtime"][uuid] = {{"lifecycle", lifecycle_name(state.lifecycle)}, {"ready", state.lifecycle == lifecycle_e::ready}, {"retryable", state.lifecycle == lifecycle_e::retryable}, {"lease_held", state.lease_held}, {"warning", state.warning}, {"plaintext_rtsp_warning", plaintext_rtsp_warning_provider_ ? plaintext_rtsp_warning_provider_(uuid) : ""}};
     return result;

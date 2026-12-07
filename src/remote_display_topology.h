@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace remote_display_topology {
@@ -48,6 +49,10 @@ namespace remote_display_topology {
     // 1920x1080). Keep mode reporting native while composing in desktop units.
     std::optional<int> layout_width;
     std::optional<int> layout_height;
+    // Desktop scale for a client output, chosen once while composing. The
+    // platform writer applies exactly this value, so the composed logical
+    // footprint and the scale on the desktop always agree.
+    std::optional<double> scale;
   };
 
   struct runtime_callbacks_t {
@@ -55,6 +60,12 @@ namespace remote_display_topology {
     // Resolve platform capability after the stable output has been reclaimed.
     // Implementations may safely downgrade requested state such as HDR.
     std::function<void(const std::string &client_uuid, mode_t &mode)> resolve_mode;
+    // Desktop scale the platform will give each client's output at its mode,
+    // queried once before every applied composition. Compositors that place
+    // outputs in logical units (KWin) report it so a client display is sized
+    // like a physical one. A client missing from the result keeps its last
+    // scale; one never resolved composes in pixels.
+    std::function<std::unordered_map<std::string, double>(const std::vector<std::pair<std::string, mode_t>> &clients)> resolve_layout_scales;
     std::function<bool(const std::vector<node_t> &composed)> apply_composed_topology;
     // The output is accepted only after this exact client identity has both the
     // requested mode and a capture-enumerated DXGI name.  Passing the mode here
@@ -183,6 +194,8 @@ namespace remote_display_topology {
       // intact so a transient capability miss can recover and ending a Remote
       // Monitor restores the normal game's mode.
       mode_t effective_mode;
+      // Desktop scale last resolved for effective_mode, if the platform has one.
+      std::optional<double> layout_scale;
       bool normal_game = false;
       std::uint64_t normal_game_token = 0;
       bool normal_release_pending = false;
@@ -213,6 +226,9 @@ namespace remote_display_topology {
     static mode_t desired_mode(const client_state_t &state);
     void resolve_effective_mode_locked(const std::string &client_uuid, client_state_t &state);
     std::vector<node_t> compose_locked(std::vector<std::string> &warnings) const;
+    // Refreshes client layout scales with one platform query, then composes.
+    // Every composition handed to apply_composed_topology goes through here.
+    std::vector<node_t> compose_for_apply_locked(std::vector<std::string> &warnings);
     static mode_t effective_mode(const node_t &node);
     static void place_relative(node_t &node, const node_t &anchor, const nlohmann::json &placement);
     static int layout_width(const node_t &node);

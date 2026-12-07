@@ -12,6 +12,8 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rtsp_stream {
@@ -59,6 +61,11 @@ namespace platf::linux_private_display {
   void remote_resolve_mode(
     const std::string &client_uuid,
     remote_display_topology::mode_t &mode
+  );
+
+  /** Desktop scale the topology writer will give each client's reserved output at its mode, from one KScreen query. */
+  std::unordered_map<std::string, double> remote_resolve_layout_scales(
+    const std::vector<std::pair<std::string, remote_display_topology::mode_t>> &clients
   );
 
   /** Atomically apply the coordinator's complete physical/client desktop graph. */
