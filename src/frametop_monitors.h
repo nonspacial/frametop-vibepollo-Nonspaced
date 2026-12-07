@@ -41,6 +41,9 @@
  * live, and put_back() ends the session under that lock before its first step: a VR layout write
  * and the desk layout's restore never interleave.
  *
+ * The windows KWin moves off a monitor one of the session's writes turns off are recorded, and go
+ * back to it once the desk layout is (frametop_window_return.h); one its user moved meanwhile stays.
+ *
  * The operating system's side is an interface (platform_t), so the component tests drive the
  * bookkeeping with a fake one; the store, the grace timer and the removal of the virtual
  * monitors are injected the same way.
@@ -50,6 +53,7 @@
 #include "frametop_monitors_plan.h"
 #include "frametop_vr_layout.h"
 #include "frametop_vr_topology.h"
+#include "frametop_window_return.h"
 
 #include <chrono>
 #include <cstdint>
@@ -86,6 +90,15 @@ namespace frametop_monitors {
     /// rotation, primary), so the manager owns the desk layout here (KDE Plasma).
     virtual bool keeps_desk_layout() const {
       return false;
+    }
+    /// The desktop's windows (KWin's, where keeps_desk_layout), each on its output
+    /// (frametop_window_return.h); nullopt when they can't be read now, or aren't here.
+    virtual std::optional<std::vector<window_t>> windows() {
+      return std::nullopt;
+    }
+    /// Moves each window to its `to`, if it's still at its `from` then. "" when asked, else why not.
+    virtual std::string move_windows(const std::vector<window_move_t> &) {
+      return "this desktop's windows aren't moved here";
     }
   };
 
@@ -327,6 +340,17 @@ namespace frametop_monitors {
     std::optional<inventory_t> read_settled_locked(const std::function<bool(const inventory_t &)> &settled);
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
+    /// Before one of the session's writes (while the VR layout is in force): the windows on the
+    /// monitors `targets` turn off are recorded where they are, and a recorded one its user moved
+    /// since the last write is let go (frametop_window_return.h).
+    void windows_before_locked(const std::vector<target_t> &targets, const inventory_t &now);
+    /// After that write, settled: where it left the recorded windows.
+    void windows_after_locked();
+    /// A session's end begins: a recorded window its user moved since the last write is let go.
+    /// From here the end's own steps move them (the virtual monitors released, the desk written).
+    void windows_check_locked();
+    /// The desk layout is back: once KScreen has their monitors on, the recorded windows go home.
+    void return_windows_locked();
 
     platform_t &platform_;
     store_t &store_;
@@ -382,6 +406,10 @@ namespace frametop_monitors {
     std::set<std::string> vr_moved_;
     std::optional<std::uint64_t> vr_seq_;
     bool apply_failed_ = false;  // apply_locked()'s pass met a refusal
+    // The windows KWin moved off the monitors a session's writes turned off, and where they go back
+    // to; whether a write since windows_before_locked() leaves them to be read again.
+    window_return_t windows_;
+    bool windows_written_ = false;
     std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
       return std::chrono::steady_clock::now();
     };

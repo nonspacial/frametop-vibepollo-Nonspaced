@@ -85,7 +85,77 @@ namespace {
     int slow_reads_after_off = 3;  // with kwin: the reads that time out after an output is turned off
     int slow_reads = 0;
 
+    // KWin's windows, a fake window source: an output turned off moves its windows onto
+    // `evacuate_to` (else the first output on), at the same place on it.
+    std::vector<window_t> wins;
+    bool windows_readable = true;
+    std::string evacuate_to;
+    std::vector<std::vector<window_move_t>> moved;  // each move_windows call
+
+    std::optional<std::vector<window_t>> windows() override {
+      if (!windows_readable) return std::nullopt;
+      return wins;
+    }
+
+    std::string move_windows(const std::vector<window_move_t> &moves) override {
+      moved.push_back(moves);
+      for (const auto &m : moves) {
+        for (auto &w : wins) {
+          if (same_place(w, m.from)) w = m.to;  // (as the script: only one still where it was read)
+        }
+      }
+      return {};
+    }
+
+    window_t &window(const std::string &id) {
+      return *std::find_if(wins.begin(), wins.end(), [&](const window_t &w) {
+        return w.id == id;
+      });
+    }
+
+    // KWin moving the windows of every output that went off since `before`.
+    void evacuate(const inventory_t &before) {
+      const auto on_now = [&](const std::string &id) {
+        for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
+          for (const auto &m : *list) {
+            if (m.id == id) return m.on;
+          }
+        }
+        return false;
+      };
+      std::string to = !evacuate_to.empty() && on_now(evacuate_to) ? evacuate_to : "";
+      for (const auto *list : {&now.monitors, &now.virtual_outputs}) {
+        for (const auto &m : *list) {
+          if (to.empty() && m.on) to = m.id;
+        }
+      }
+      for (const auto *list : {&before.monitors, &before.virtual_outputs}) {
+        for (const auto &m : *list) {
+          if (!m.on || on_now(m.id)) continue;
+          for (auto &w : wins) {
+            if (w.output == m.id) w.output = to;
+          }
+        }
+      }
+    }
+
+    // Something other than the manager turning an output off (the host's cleanup of a virtual one).
+    void turn_off(const std::string &id) {
+      const auto before = now;
+      get(id).on = false;
+      get(id).place = json::object();
+      evacuate(before);
+    }
+
     std::string apply(const std::vector<target_t> &targets, const inventory_t &) override {
+      const auto before_windows = now;
+      struct evacuation_t {
+        fake_platform_t &self;
+        const inventory_t &before;
+        ~evacuation_t() {
+          self.evacuate(before);
+        }
+      } evacuation {*this, before_windows};
       applied.push_back(targets);
       if (!refuse.empty()) return refuse;
       if (refuse_when) {
@@ -2639,4 +2709,131 @@ TEST_F(FrametopPcTest, DTheSwitchOffPutsDp2BackWithTheVirtualMonitorLeftOfIt) {
   EXPECT_EQ(where("HDMI-A-1"), (vr_point_t {dp.x + 1920, dp.y - 226})) << "DP-2 on its desk place beside HDMI-A-1";
   EXPECT_EQ(where("Virtual-1"), (vr_point_t {dp.x - 2259, dp.y}));
   EXPECT_EQ(where("Virtual-1").x, 0) << "normalised: nothing negative";
+}
+
+// --- #25: the windows KWin moved off a monitor the VR layout turned off go back with the desk ---
+
+namespace {
+  window_t win(const std::string &id, const std::string &output, int x, int y, int width = 800, int height = 600) {
+    return {id, output, x, y, width, height};
+  }
+
+  struct FrametopWindowReturn: FrametopVrLayout {
+    void SetUp() override {
+      FrametopVrLayout::SetUp();
+      // w1 on B, which the VR layout turns off; w2 on A, which stays on.
+      platform.wins = {win("w1", "B", 100, 50), win("w2", "A", 10, 10, 640, 480)};
+    }
+
+    bool at(const std::string &id, const window_t &where) {
+      return same_place(platform.window(id), where);
+    }
+
+    // The session: the switch on, B off in VR (KWin moves w1 off it), then the stream lost and
+    // the grace run out.
+    void end(std::shared_ptr<void> &lease) {
+      lease.reset();
+      timers.run_all();
+      run_all_cleanups();
+    }
+  };
+}  // namespace
+
+TEST_F(FrametopWindowReturn, AWindowOnAMonitorOffInTheVrLayoutGoesBackWithTheDeskLayout) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_FALSE(platform.get("B").on);
+  ASSERT_EQ(platform.window("w1").output, "A") << "KWin moved it off B";
+  EXPECT_EQ(manager.state()["windows_to_return"], 1);
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "back on B, where it was";
+  EXPECT_TRUE(at("w2", win("w2", "A", 10, 10, 640, 480)));
+  ASSERT_EQ(platform.moved.size(), 1u);
+  ASSERT_EQ(platform.moved[0].size(), 1u) << "only the window KWin moved";
+  EXPECT_EQ(platform.moved[0][0].from.output, "A") << "moved only if it's still where KWin left it";
+  EXPECT_EQ(manager.state()["windows_to_return"], 0);
+}
+
+TEST_F(FrametopWindowReturn, AWindowItsUserMovedIsLeftWhereTheyPutIt) {
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  platform.window("w1") = win("w1", "Virtual-1", 300, 200);  // dragged onto the virtual monitor
+  // Another VR write before the end: where it leaves w1 isn't taken as KWin's place for it.
+  auto moved = layout(true);
+  moved.virtual_monitors["frametop-pc-2"] = {2560, 0};
+  ASSERT_EQ(manager.set_vr_layout(moved), "");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "Virtual-1", 300, 200)));
+  EXPECT_TRUE(platform.moved.empty() || platform.moved.back().empty());
+}
+
+TEST_F(FrametopWindowReturn, AWindowTheEndsReleaseMovesAgainStillGoesBack) {
+  // KWin put w1 on the virtual monitor; the end's release takes that away, and KWin moves w1
+  // again before the desk layout is written.
+  platform.evacuate_to = "Virtual-1";
+  virtual_monitor("Virtual-1");
+  host_restore = [this] {
+    platform.turn_off("Virtual-1");
+  };
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  ASSERT_EQ(platform.window("w1").output, "Virtual-1");
+  end(lease);
+  ASSERT_TRUE(desk_is_back());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+}
+
+TEST_F(FrametopWindowReturn, AMonitorThePlanTurnsOffGetsItsWindowsBackToo) {
+  // "Let Frametop control ... displays" with B without a display: the plan turns it off at the
+  // connect, before any VR layout.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", true}}}}}, {"others_off", true}}), "");
+  auto lease = manager.hold();
+  ASSERT_FALSE(platform.get("B").on);
+  ASSERT_EQ(platform.window("w1").output, "A");
+  end(lease);
+  ASSERT_TRUE(platform.get("B").on);
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
+}
+
+TEST_F(FrametopWindowReturn, WindowsThatCantBeReadLeaveTheDeskLayoutAsItWas) {
+  platform.windows_readable = false;
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
+  end(lease);
+  EXPECT_TRUE(desk_is_back()) << "the desk layout comes back all the same";
+  EXPECT_FALSE(flag_on_disk());
+  EXPECT_TRUE(platform.moved.empty());
+}
+
+TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {
+  // The PC test of #25: DP-2 has no panel, so it's off in the VR layout and KWin moves its window
+  // onto HDMI-A-1; Frametop lets go at headset off ("Disconnect Monitor"), and it's back on DP-2.
+  platform.wins = {win("konsole", "DP-2", 200, 100, 1000, 700)};
+  auto manager = start();
+  manager.set_pause([](auto) {});
+  auto lease = manager.hold();
+  auto l = body(true);
+  l.monitors = {{"HDMI-A-1", {0, 0}}};
+  l.virtual_monitors["frametop-linux-pc-virtual"] = {3072, 0};
+  l.off = {"DP-2"};
+  l.anchor.emplace("HDMI-A-1", vr_point_t {0, 0});
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  ASSERT_FALSE(platform.get("DP-2").on);
+  ASSERT_EQ(platform.window("konsole").output, "HDMI-A-1");
+  manager.stream_ends(manager_t::end_e::clean);
+  lease.reset();
+  timers.run_all();
+  ASSERT_TRUE(platform.get("DP-2").on);
+  EXPECT_TRUE(same_place(platform.window("konsole"), win("konsole", "DP-2", 200, 100, 1000, 700)));
 }
