@@ -2603,6 +2603,34 @@ TEST_F(FrametopVrLayout, EveryRealMonitorOffWhileAVirtualOneIsOn) {
   EXPECT_FALSE(platform.get("A").on);
 }
 
+TEST_F(FrametopVrLayout, HiddenThenShownAgainWhileAVirtualOneStreams) {
+  // Frametop #23 (Sol S12, round 2): both real monitors' panels hidden while the virtual monitor
+  // streams, then shown again. The layout that shows them names them placed again, with nothing hidden
+  // left: still taken, its frame going by the live virtual monitor while every real one is off, and the
+  // plan, which wants them on again, turns them on and they're placed.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  vr_layout_t hidden;
+  hidden.real_monitors = true;
+  hidden.off = {"A", "B"};
+  hidden.hidden = {"A", "B"};
+  hidden.virtual_monitors["frametop-pc-2"] = {0, 0};
+  hidden.clients["frametop-pc-2"] = "u2";
+  // hidden: the layout first, which names them hidden, then the plan of them all off (Frametop's order)
+  ASSERT_EQ(manager.set_vr_layout(hidden), "");
+  ASSERT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", false}}}, {"B", {{"on", false}}}}}, {"others_off", true}}), "");
+  ASSERT_FALSE(platform.get("A").on);
+  ASSERT_FALSE(platform.get("B").on);
+  // shown again: the plan first (Frametop's order), then the layout with both placed and none off
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  EXPECT_EQ(manager.set_vr_layout(layout()), "") << "the way back to a real output: taken";
+  EXPECT_TRUE(platform.get("A").on);
+  EXPECT_TRUE(platform.get("B").on);
+  EXPECT_EQ(rel("B"), B_VR) << "placed as the layout has it";
+}
+
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
   // The write turns A, the primary, off (KDE hands the primary to B) and doesn't check out: the
   // rollback turns A on and makes it the primary again, and checks it is.

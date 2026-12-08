@@ -26,6 +26,8 @@
  *   the first one on) stays on where it is (`kept_on`), unless a virtual output stays on and the real
  *   monitors are off for hidden panels (the switch on, `hidden`: Frametop's #23, every real monitor's
  *   panel hidden while a virtual monitor streams); with no real monitor's panel at all, one stays on.
+ *   With every real monitor off, a live virtual monitor it places ties the frame while `hidden` names
+ *   any, and while it places a real one that's still off (shown again, the plan turning it on).
  * - The primary Frametop names (`primary_named`, with the switch on: a real monitor's id or a virtual
  *   monitor's client) is the topology's `primary`, made KDE's and checked.
  * - Normalised: the frame goes onto the live desktop with the top left of all the outputs on at 0,0
@@ -132,8 +134,15 @@ namespace frametop_monitors {
     for (const auto &[id, p] : anchors) {
       if (const auto live = on_at(find_in(in.live.monitors, id))) return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, id};
     }
-    // Every real monitor off (Frametop #23): a virtual monitor it places that's on ties the frame.
-    if (in.layout.real_monitors && !in.layout.hidden.empty() && in.output_of) {
+    // Every real monitor off (Frametop #23): a virtual monitor it places that's on ties the frame, while
+    // their panels are hidden, and on the way back, when the layout places a real monitor that's still
+    // off (its panel shown again: the plan turns it on next, and the next write places it by it: Sol,
+    // round 2; one the plan has just turned on with no place yet the same).
+    const bool coming_back = std::any_of(in.layout.monitors.begin(), in.layout.monitors.end(), [&](const auto &named) {
+      const auto *m = find_in(in.live.monitors, named.first);
+      return m && !on_at(m);   // (off, or just turned on with no place yet)
+    });
+    if (in.layout.real_monitors && (!in.layout.hidden.empty() || coming_back) && in.output_of) {
       for (const auto &[client, p] : in.layout.virtual_monitors) {
         const auto output = in.output_of(client);
         if (const auto live = output ? on_at(find_in(in.live.virtual_outputs, *output)) : std::nullopt) {
