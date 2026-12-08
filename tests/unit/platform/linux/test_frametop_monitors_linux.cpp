@@ -309,6 +309,10 @@ TEST(FrametopMonitorsKScreen, ArgumentsRefuseWhatIsNotThere) {
   EXPECT_TRUE(kscreen::arguments_for({missing}, json::object(), &error).empty());
 }
 
+TEST(FrametopMonitorsKScreen, ItsDeskRecordIsItsSessionsOwners) {
+  EXPECT_EQ(kscreen::platform_t(nullptr, never_virtual, nullptr, "1000:desktop").session_owner(), "1000:desktop");
+}
+
 TEST(FrametopMonitorsKScreen, OwnsTheDeskLayoutAndWritesItsWholePlace) {
   EXPECT_TRUE(kscreen::platform_t(nullptr, never_virtual).keeps_desk_layout());
   EXPECT_FALSE(hypr::platform_t(nullptr, never_virtual).keeps_desk_layout()) << "Hyprland's grace is the plan's own";
@@ -403,7 +407,7 @@ TEST(FrametopKWinWindows, AMoveIsOneCheckedWordEachWay) {
   // Nothing but an id, connector names and integers is carried, on either side.
   EXPECT_EQ(kw::move_argument({{id1, "DP-2'+x", 0, 0, 1, 1}, {id1, "DP-2", 0, 0, 1, 1}}), "");
   EXPECT_EQ(kw::move_argument({{id1, "DP-2", 0, 0, 1, 1}, {id2, "DP-2", 0, 0, 1, 1}}), "") << "not the same window";
-  // Sol S7: each case has every field, so it's refused for its own reason.
+  // Each case has every field, so it's refused for its own reason.
   const std::string good = "{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0";
   ASSERT_TRUE(kw::parse_move(good)) << "the base the cases below each change one thing of";
   for (const auto *bad : {"{x}|DP-2|0|0|1|1|DP-2|0|0|1|1|0|0|0",  // not KWin's id
@@ -471,7 +475,7 @@ TEST(FrametopKWinWindows, MovesGoInRunsOfAtMost32AndSayWhatWasntMoved) {
 }
 
 TEST(FrametopKWinWindows, AReadWithADeadlineGivesKScreensQueryThatDeadline) {
-  // Sol S4: the windows' wait passes its deadline to the query itself.
+  // The windows' wait passes its deadline to the query itself.
   struct link_t: kscreen::link_t {
     std::vector<std::optional<std::chrono::steady_clock::time_point>> asked;
 

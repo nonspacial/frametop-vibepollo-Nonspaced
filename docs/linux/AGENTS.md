@@ -175,6 +175,13 @@ layout comes back, each one still where KWin left it. A move is one checked
 word per window (id, connector names, integers; at most 32 per request), and
 the worker's KWin script receives it as JSON data, never as code.
 
+Frametop's desk-layout record (`frametop_monitors.json`: the desk layout, the
+"VR layout in force" flag, and the monitors its plan changed) is bound to the
+session's UID and role, as the private display's snapshot is. A host bound to
+another session never writes it: it keeps the record, as it was, for its owner,
+whose next host puts it back. A record from a build before owners were recorded
+is taken by the first session that loads it.
+
 The privileged virtual-display helpers and units use fixed root-owned `/usr`
 paths. `vibeshine-drm-setup.service` rebuilds the installed module when its
 source fingerprint changes, but cannot replace a module already used by the

@@ -61,6 +61,18 @@ namespace frametop_monitors {
       return desk;
     }
 
+    // What a run left to put back on its desktop, in the store: bound to the desktop's owner.
+    constexpr const char *owned_keys[] {"saved", "set", "pending", "vr_layout", "desk_layout", "desk_unknown"};
+
+    // Whether `record` (owned_keys' fields) has anything to put back.
+    bool worth_keeping(const json &record) {
+      const auto has = [&](const char *key) {
+        return record.contains(key) && (record[key].is_array() || record[key].is_object()) && !record[key].empty();
+      };
+      return has("saved") || has("set") || has("pending") || record.value("vr_layout", false) == true ||
+             record.value("desk_unknown", false) == true;
+    }
+
     // The outputs on in `now`, the real monitors and the virtual ones, each with its logical size
     // (its mode over its scale, turned with it; 0 where that isn't known).
     outputs_t outputs_on(const inventory_t &now) {
@@ -125,8 +137,11 @@ namespace frametop_monitors {
       desk = json::array();
       for (const auto &m : *desk_) desk.push_back(to_json(m));
     }
-    // One file, written whole (write_json_atomic): the flag is never on disk without its record.
-    return store_.save({{"version", 1}, {"plan", to_json(plan_)}, {"others_off", others_off_}, {"saved", std::move(saved)}, {"set", to_json(set_)}, {"pending", to_json(pending_)}, {"vr_layout", desk_.has_value()}, {"desk_layout", std::move(desk)}, {"desk_unknown", desk_unknown_}});
+    // One file, written whole (write_json_atomic): the flag is never on disk without its record. What
+    // it puts back is this desktop owner's; other owners' records ride along as they were.
+    json state {{"version", 1}, {"owner", owner_}, {"plan", to_json(plan_)}, {"others_off", others_off_}, {"saved", std::move(saved)}, {"set", to_json(set_)}, {"pending", to_json(pending_)}, {"vr_layout", desk_.has_value()}, {"desk_layout", std::move(desk)}, {"desk_unknown", desk_unknown_}};
+    if (!foreign_.empty()) state["others"] = foreign_;
+    return store_.save(state);
   }
 
   void manager_t::settle_pending_locked(const inventory_t &now) {
@@ -143,10 +158,40 @@ namespace frametop_monitors {
     pending_.clear();
   }
 
+  void manager_t::sort_owners_locked(json &state) {
+    json others = state.contains("others") && state["others"].is_object() ? state["others"] : json::object();
+    state.erase("others");
+    // A record without an owner is from a build before records had one (one desktop session per
+    // host then): the first session to load it takes it as its own, and it's saved with its owner.
+    const bool legacy = !state.contains("owner");
+    if (legacy && worth_keeping(state)) log("a record from before desktop owners were recorded is taken as this desktop's (" + owner_ + ")");
+    const std::string owner = legacy ? owner_ : state["owner"].is_string() ? state["owner"].get<std::string>() : std::string {"?"};
+    if (owner != owner_) {
+      json theirs = json::object();
+      for (const auto *key : owned_keys) {
+        if (state.contains(key)) theirs[key] = state[key];
+        state.erase(key);
+      }
+      if (worth_keeping(theirs) && !others.contains(owner)) {
+        log("what another desktop's session (" + owner + ") left to put back is kept for it, not put back on this one (" + owner_ + ")");
+        others[owner] = std::move(theirs);
+      }
+    }
+    if (others.contains(owner_)) {
+      // This owner's, kept while another's desktop was here: it's put back now (start()).
+      log("putting back what this desktop's last session (" + owner_ + ") left, kept while another's ran");
+      for (const auto &[key, value] : others[owner_].items()) state[key] = value;
+      others.erase(owner_);
+    }
+    foreign_ = std::move(others);
+  }
+
   void manager_t::load_locked() {
     if (loaded_) return;
     loaded_ = true;
-    const auto loaded = store_.load();
+    owner_ = platform_.session_owner();
+    auto loaded = store_.load();
+    if (loaded.state && loaded.state->is_object() && platform_.keeps_desk_layout()) sort_owners_locked(*loaded.state);
     if (loaded.unreadable && platform_.keeps_desk_layout()) {
       // It may have held the flag: the monitors may be in a VR layout now.
       log("the saved state couldn't be read: the next connect records no desk layout");
@@ -290,6 +335,7 @@ namespace frametop_monitors {
       held_ = true;
       ++generation_;  // a pending grace (or an end not begun) no longer ends it
       last_end_.reset();
+      last_activity_.reset();
       exit_requested_ = false;
       if (vr_ && !vr_->for_session && clock_() - vr_received_ > pending_ttl) {
         log("a VR layout that waited too long for a connect is dropped: another session's");
@@ -313,6 +359,8 @@ namespace frametop_monitors {
       log("Frametop connected after its saved state couldn't be read: the monitors may be in a VR layout, so the "
           "desk layout isn't recorded this session");
       live_ = true;
+      vr_seq_ = vr_ ? vr_->seq : std::nullopt;  // (a new session counts its layouts again, as below)
+      vr_boot_ = vr_ ? vr_->boot : std::nullopt;
       return {};
     }
     const auto before = desk_;
@@ -331,6 +379,10 @@ namespace frametop_monitors {
       return "the desk layout couldn't be saved";
     }
     live_ = true;
+    // A new session counts its layouts again: the one that waited for this connect, else none (a seq
+    // from an older session, or a sender whose clock stepped back, never makes this one's stale).
+    vr_seq_ = vr_ ? vr_->seq : std::nullopt;
+    vr_boot_ = vr_ ? vr_->boot : std::nullopt;
     return {};
   }
 
@@ -357,9 +409,11 @@ namespace frametop_monitors {
     return_windows(std::move(windows), clock, pause);
   }
 
-  void manager_t::stream_ends(end_e how) {
+  void manager_t::stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity) {
     std::lock_guard lock {mutex_};
     last_end_ = how;
+    // The latest of the ended streams' clients: the session was alive until then.
+    if (last_activity) last_activity_ = last_activity_ ? std::max(*last_activity_, *last_activity) : *last_activity;
   }
 
   void manager_t::let_go() {
@@ -410,18 +464,40 @@ namespace frametop_monitors {
       // or after Frametop said it's going); a lost or unexplained end (or a launch that never
       // streamed) waits the grace for a resume.
       const bool at_once = live_ && (last_end_ == end_e::clean || (exit_requested_ && last_end_ != end_e::lost));
+      // The grace counts from when its client was last heard from (spec story 21: the desk layout back
+      // within it of the Frame vanishing): telling it was gone and the teardown come out of it.
+      auto wait = grace_;
+      if (last_activity_) {
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - *last_activity_);
+        wait = std::clamp(grace_ - since, std::chrono::milliseconds {0}, grace_);
+      }
       log(std::string {"the last Frametop stream ended: "} + (desk_ ? "the desk layout comes" : "the monitors go") + " back " +
-          (at_once ? std::string {"now"} : "in " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) + " s"));
-      restore_later_locked(generation, at_once ? std::chrono::milliseconds {0} : grace_);
+          (at_once ? std::string {"now"} : "in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()) + " ms" +
+                                               (last_activity_ ? " (" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) +
+                                                                   " s from its client's last word)" :
+                                                                 std::string {})));
+      restore_later_locked(generation, at_once ? std::chrono::milliseconds {0} : wait);
     } else if (!set_.empty()) {
       schedule_(recheck_after, [this, generation] {
-        std::lock_guard lock {mutex_};
-        if (generation == generation_ && holders_ > 0) {
-          apply_locked();
-          write_vr_locked();
-        }
+        // Inside the desktop's write boundary, before the lock: never in the middle of a composition.
+        const bool ran = in_display_write([this, generation] {
+          std::lock_guard lock {mutex_};
+          if (generation == generation_ && holders_ > 0) {
+            apply_locked();
+            write_vr_locked();
+          }
+        });
+        if (!ran) log("the monitors weren't checked again: the desktop's layout was being changed");
       });
     }
+  }
+
+  bool manager_t::in_display_write(const std::function<void()> &write) {
+    if (!host_.display_write) {
+      write();
+      return true;
+    }
+    return host_.display_write(write);
   }
 
   void manager_t::restore_later_locked(std::uint64_t generation, std::chrono::milliseconds after) {
@@ -536,6 +612,8 @@ namespace frametop_monitors {
       vr_written_ = false;
       vr_moved_.clear();  // the desk layout is back: nothing a VR write moved is left
       if (vr_ && vr_->for_session) vr_.reset();  // one that came since waits for the next connect (pending_ttl)
+      vr_seq_ = vr_ ? vr_->seq : std::nullopt;  // the session's count ends with it
+      vr_boot_ = vr_ ? vr_->boot : std::nullopt;
       publish_locked();
       if (desk_unknown_) {
         desk_unknown_ = false;  // the session it kept from recording is over
@@ -577,7 +655,8 @@ namespace frametop_monitors {
   }
 
   bool manager_t::write_desk_locked(desk_write_e how) {
-    const auto now = platform_.inventory();
+    const auto deadline = clock_() + settle_time;
+    const auto now = platform_.inventory_until(deadline);
     if (!now) {
       log("couldn't read the monitors to put the desk layout back");
       return false;
@@ -619,8 +698,26 @@ namespace frametop_monitors {
         }
       }
     }
+    if (!targets.empty()) {
+      if (const auto error = platform_.apply(targets, *now); !error.empty()) {
+        last_error_ = error;
+        log("couldn't put the desk layout back: " + error);
+        return false;
+      }
+    }
+    // Read back before anything is let go: a write the desktop took and didn't apply (KWin refusing a
+    // place silently), or a desktop that can't be read now, keeps the record and the flag for a retry.
+    std::string why;
+    const auto after = read_settled_locked([&](const inventory_t &inv) {
+      return desk_holds_locked(waiting, inv, nullptr);
+    }, deadline);
+    if (!after || !desk_holds_locked(waiting, *after, &why)) {
+      last_error_ = after ? why : "couldn't read the monitors after writing the desk layout";
+      log("the desk layout isn't back (" + last_error_ + "): it stays recorded");
+      return false;
+    }
     // Every monitor there is as it was in the desk layout: nothing the plan changed is left.
-    if (!put_targets_locked(targets, *now, "the desk layout")) return false;
+    put_targets_locked({}, *now, "the desk layout");
     if (how == desk_write_e::end) {
       std::erase_if(*desk_, [&](const monitor_t &m) {
         return std::find(waiting.begin(), waiting.end(), m.id) == waiting.end();
@@ -631,6 +728,26 @@ namespace frametop_monitors {
     log(how == desk_write_e::keep_record ? "the desk layout is back, and stays recorded" :
         desk_ ? "the desk layout is back, but for what isn't there to take it" : "the desk layout is back");
     return true;
+  }
+
+  bool manager_t::desk_holds_locked(const std::vector<std::string> &waiting, const inventory_t &now, std::string *why) const {
+    // The desk record as a whole topology (frametop_vr_topology.h), each entry checked whole: its place
+    // relative to the first one on, and its mode, scale, rotation and priority order as recorded.
+    vr_topology_t desk;
+    for (const auto &was : *desk_) {
+      if (std::find(waiting.begin(), waiting.end(), was.id) != waiting.end()) continue;
+      const auto at = was.on ? live_place(was) : std::nullopt;
+      desk.outputs[was.id] = {was.on, at.value_or(vr_point_t {})};
+      if (!was.on) continue;
+      desk.exact[was.id] = was;
+      if (desk.anchor.empty() && at) desk.anchor = was.id;
+    }
+    std::string failed;
+    if (vr_topology_holds(desk, now, &failed)) return true;
+    if (why) *why = failed.find(" isn't as the VR layout has it") != std::string::npos ?
+                      failed.substr(0, failed.find(' ')) + " isn't on, off or placed as the desk layout has it" :
+                      failed;
+    return false;
   }
 
   bool manager_t::put_targets_locked(const std::vector<target_t> &targets, const inventory_t &now, const std::string &what) {
@@ -818,23 +935,31 @@ namespace frametop_monitors {
     std::string error;
     auto plan = plan_from_json(body["monitors"], &error);
     if (!plan) return error;
-    std::lock_guard lock {mutex_};
-    load_locked();
-    const auto now = platform_.inventory();
-    if (!now) return "couldn't read the monitors";
-    const auto whole = resolve_sizes(others_off ? with_others_off(*plan, *now) : *plan, *now, saved_);
-    std::vector<monitor_t> going_back;
-    for (const auto &[id, wish] : set_) {
-      const auto *was = find(saved_, id);
-      if (!whole.contains(id) && was) going_back.push_back(*was);
-    }
-    if (error = validate(whole, *now, going_back, virtual_keeps_locked(*now)); !error.empty()) return error;
-    plan_ = std::move(*plan);
-    others_off_ = others_off;
-    save_locked();
-    if (holders_ > 0 || !set_.empty()) apply_locked();
-    write_vr_locked();  // a monitor the plan turned on goes where the VR layout has it
-    return {};
+    // Inside the desktop's write boundary, as a VR layout's write is: the plan's changes and the VR
+    // write after them never interleave with a Remote Monitor's composition.
+    const bool ran = in_display_write([&] {
+      std::lock_guard lock {mutex_};
+      load_locked();
+      const auto now = platform_.inventory();
+      if (!now) {
+        error = "couldn't read the monitors";
+        return;
+      }
+      const auto whole = resolve_sizes(others_off ? with_others_off(*plan, *now) : *plan, *now, saved_);
+      std::vector<monitor_t> going_back;
+      for (const auto &[id, wish] : set_) {
+        const auto *was = find(saved_, id);
+        if (!whole.contains(id) && was) going_back.push_back(*was);
+      }
+      if (error = validate(whole, *now, going_back, virtual_keeps_locked(*now)); !error.empty()) return;
+      plan_ = std::move(*plan);
+      others_off_ = others_off;
+      save_locked();
+      if (holders_ > 0 || !set_.empty()) apply_locked();
+      write_vr_locked();  // a monitor the plan turned on goes where the VR layout has it
+    });
+    if (!ran) return std::string {busy} + "the desktop's layout is being changed; try again";
+    return error;
   }
 
   bool manager_t::vr_in_force_locked() const {
@@ -856,10 +981,10 @@ namespace frametop_monitors {
                        why);
   }
 
-  bool manager_t::restore_locked(const inventory_t &before) {
+  bool manager_t::restore_locked(const inventory_t &before, std::chrono::steady_clock::time_point deadline) {
     // Every output back as it was before the write: the whole topology, not only what it sent, with
     // each one's whole place (scale, rotation, priority: which one is primary), not only where.
-    const auto now = platform_.inventory();
+    const auto now = platform_.inventory_until(deadline);
     if (!now) {
       log("couldn't read the monitors to put them back as they were before the VR layout");
       return false;
@@ -924,7 +1049,7 @@ namespace frametop_monitors {
     std::string why;
     const auto after = read_settled_locked([&](const inventory_t &inv) {
       return vr_topology_holds(was, inv, &why);
-    });
+    }, deadline);
     if (!after || !vr_topology_holds(was, *after, &why)) {
       log("the monitors aren't back as they were before the VR layout: " + (after ? why : std::string {"couldn't read them"}));
       return false;
@@ -933,15 +1058,22 @@ namespace frametop_monitors {
     return true;
   }
 
-  std::optional<inventory_t> manager_t::read_settled_locked(const std::function<bool(const inventory_t &)> &settled) {
+  std::optional<inventory_t> manager_t::read_settled_locked(const std::function<bool(const inventory_t &)> &settled,
+                                                             std::chrono::steady_clock::time_point deadline) {
     // KScreen can take a while after a write, a monitor turned off above all (its query times out
     // while KWin turns the output off): asked again, a while apart, until the desktop is as wanted
-    // or settle_time has passed. The last answer read (none: never read).
+    // or the deadline has passed on the clock, every query and pause counted (a query that times out
+    // takes seconds), so the manager's lock goes in time. The last answer read (none: never read).
     std::optional<inventory_t> last;
     const auto tries = std::max<std::int64_t>(1, settle_time / settle_step);
     for (std::int64_t i = 0; i < tries; ++i) {
-      if (i) pause_(settle_step);
-      if (auto now = platform_.inventory()) {
+      if (i) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock_());
+        if (left <= std::chrono::milliseconds {0}) break;
+        pause_(std::min(settle_step, left));
+        if (clock_() >= deadline) break;
+      }
+      if (auto now = platform_.inventory_until(deadline)) {  // the query stops at the deadline too
         if (settled(*now)) return now;
         last = std::move(now);
       }
@@ -949,9 +1081,14 @@ namespace frametop_monitors {
     return last;
   }
 
-  bool manager_t::write_vr_locked() {
+  bool manager_t::write_vr_locked(std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (!vr_ || !vr_in_force_locked()) return true;
-    const auto now = platform_.inventory();
+    // One budget for the write, its check and its rollback (vr_write_budget, or the caller's for all its
+    // writes): the check gets settle_time of it at most, the rollback the rest.
+    const auto started = clock_();
+    const auto budget = deadline.value_or(started + vr_write_budget);
+    const auto check_until = std::min(started + settle_time, budget);
+    const auto now = platform_.inventory_until(check_until);
     if (!now) {
       last_error_ = "couldn't read the monitors to write the VR layout";
       log(last_error_);
@@ -992,7 +1129,7 @@ namespace frametop_monitors {
       if (error.empty()) {
         const auto after = read_settled_locked([&](const inventory_t &inv) {
           return vr_topology_holds(*topology, inv);
-        });
+        }, check_until);
         if (!after) {
           failed = "couldn't read the monitors after the write";
         } else {
@@ -1002,7 +1139,7 @@ namespace frametop_monitors {
       if (!failed.empty()) {
         last_error_ = failed;
         log("the VR layout didn't take (" + failed + "): the monitors go back as they were before it");
-        restore_locked(*now);
+        restore_locked(*now, budget);
         windows_after_locked();
         return false;
       }
@@ -1033,7 +1170,9 @@ namespace frametop_monitors {
     if (!platform_.keeps_desk_layout()) return "Frametop's VR layout is for KDE Plasma (this host keeps no desk layout)";
     std::lock_guard lock {mutex_};
     load_locked();
-    if (layout.seq && vr_seq_ && *layout.seq <= *vr_seq_) {
+    // The seq counts within one boot of its sender: one from another boot (a reboot, its clock started
+    // again) is never stale against this one's.
+    if (layout.seq && vr_seq_ && layout.boot == vr_boot_ && *layout.seq <= *vr_seq_) {
       // An older send that landed after a newer one: the newer one stands.
       if (taken) *taken = vr_taken_e::stale;
       return {};
@@ -1044,16 +1183,18 @@ namespace frametop_monitors {
       vr_ = std::move(layout);
       vr_received_ = clock_();
       vr_written_ = false;
-      if (vr_->seq) vr_seq_ = vr_->seq;
+      if (vr_->seq) vr_seq_ = vr_->seq, vr_boot_ = vr_->boot;
       log("Frametop's VR layout is kept: it's written at the next connect, once the desk layout is recorded");
       if (taken) *taken = vr_taken_e::pending;
       return {};
     }
     layout.for_session = true;
+    // Every write this takes, and its rollback, within one budget: the POST's answer gets back in time.
+    const auto deadline = clock_() + vr_write_budget;
     auto previous = std::exchange(vr_, std::move(layout));
     // Its places and off list as one checked write (undone if it doesn't take); only then the
     // plan, which agrees with the off list, turns on what it now wants on, and those are placed.
-    if (!write_vr_locked()) {
+    if (!write_vr_locked(deadline)) {
       const auto why = "the VR layout couldn't be written: " + last_error_;
       // Refused, so it never happens later (a connect, the composition): the one before stands.
       vr_ = std::move(previous);
@@ -1062,9 +1203,9 @@ namespace frametop_monitors {
     }
     if (holders_ > 0) {
       if (!apply_locked()) log("the plan didn't take after the VR layout: " + last_error_);
-      if (!write_vr_locked()) log("a monitor the plan turned on isn't placed yet: " + last_error_);
+      if (!write_vr_locked(deadline)) log("a monitor the plan turned on isn't placed yet: " + last_error_);
     }
-    if (vr_->seq) vr_seq_ = vr_->seq;
+    if (vr_->seq) vr_seq_ = vr_->seq, vr_boot_ = vr_->boot;
     if (taken) *taken = vr_taken_e::written;
     return {};
   }

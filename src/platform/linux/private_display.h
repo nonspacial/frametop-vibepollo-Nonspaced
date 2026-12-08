@@ -91,6 +91,9 @@ namespace platf::linux_private_display {
   std::optional<std::string> output_for_client(const std::string &client_uuid);
   /** The scale a client's output had when last seen on (kept across restarts), if any. */
   std::optional<double> retained_client_scale(const std::string &client_uuid);
+  /** Whose desktop session this is ("UID:ROLE"): the saved display snapshot's owner, which Frametop's
+   *  desk layout record is bound to as well. */
+  std::string session_owner();
 
   /** Queue topology restoration through the session helper; true means accepted. */
   bool revert();

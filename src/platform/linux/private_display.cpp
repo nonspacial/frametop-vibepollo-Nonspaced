@@ -2492,6 +2492,10 @@ namespace platf::linux_private_display {
     return true;
   }
 
+  std::string session_owner() {
+    return snapshot_owner();
+  }
+
   bool is_kernel_output(const std::string &output_name) {
     return is_managed_output(output_name);
   }

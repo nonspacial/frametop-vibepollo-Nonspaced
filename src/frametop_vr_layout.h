@@ -11,7 +11,8 @@
  *    "monitors": {"HDMI-A-1": {"x": 1920, "y": 1271}, ...},     real monitors, by id (KScreen's output name)
  *    "virtual":  {"frametop-pc-2": {"x": 4992, "y": 1499}, ...},  Frametop's virtual monitors, by client name
  *    "off": ["DP-2", ...],                                       real monitors off in the VR layout
- *    "seq": 1765...}                                             optional: an older one than the last is ignored
+ *    "seq": 1765...,                                             optional: an older one than the last is ignored
+ *    "boot": "6c1f...",                                           optional: the sender's boot; seq counts within one
  *    "anchor": {"id": "HDMI-A-1", "x": 1920, "y": 1271},          the real monitor its frame is anchored on
  *    "primary": "HDMI-A-1",                                       optional: the primary (an id, or a virtual monitor's client)
  *    "hidden": ["DP-2"]}                                          optional: those of `off` whose panels are hidden
@@ -54,6 +55,9 @@ namespace frametop_monitors {
     bool real_monitors = false;
     /// Its sender's sequence number (none: not numbered); one older than the last taken is stale.
     std::optional<std::uint64_t> seq;
+    /// The sender's boot (Frametop's: the Frame's boot id): its seq counts up within one boot, so a seq
+    /// from another boot is never stale against this one's (none: not said).
+    std::optional<std::string> boot;
     /// Each virtual monitor's paired client, by client name (its uuid; looked up as it comes, the
     /// output it has is looked up at each write).
     std::map<std::string, std::string> clients;
@@ -105,6 +109,14 @@ namespace frametop_monitors {
     // KScreen keeps positions well inside this; a layout of a few 8K monitors fits.
     constexpr int max_coordinate = 65535;
 
+    // A whole x or y within max_coordinate, or nullopt.
+    inline std::optional<int> coordinate(const nlohmann::json &value) {
+      if (!value.is_number_integer()) return std::nullopt;
+      const auto v = value.get<long long>();
+      if (v < -max_coordinate || v > max_coordinate) return std::nullopt;
+      return static_cast<int>(v);
+    }
+
     inline bool points(const nlohmann::json &value, const char *what, std::map<std::string, vr_point_t> &out, std::string *error) {
       if (!value.is_object()) {
         if (error) *error = std::string {what} + " is {NAME: {\"x\", \"y\"}}";
@@ -155,7 +167,19 @@ namespace frametop_monitors {
         if (error) *error = "anchor is {\"id\", \"x\", \"y\"}";
         return std::nullopt;
       }
-      out.anchor.emplace(a["id"].get<std::string>(), vr_point_t {a["x"].get<int>(), a["y"].get<int>()});
+      const auto x = vr_layout_detail::coordinate(a["x"]), y = vr_layout_detail::coordinate(a["y"]);
+      if (!x || !y) {
+        if (error) *error = "anchor is out of range";
+        return std::nullopt;
+      }
+      out.anchor.emplace(a["id"].get<std::string>(), vr_point_t {*x, *y});
+    }
+    if (body.contains("boot")) {
+      if (!body["boot"].is_string() || !vr_layout_detail::name_ok(body["boot"].get<std::string>())) {
+        if (error) *error = "boot is the sender's boot id";
+        return std::nullopt;
+      }
+      out.boot = body["boot"].get<std::string>();
     }
     if (body.contains("primary")) {
       if (!body["primary"].is_string() || !vr_layout_detail::name_ok(body["primary"].get<std::string>())) {

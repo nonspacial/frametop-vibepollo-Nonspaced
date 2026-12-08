@@ -34,6 +34,9 @@ namespace confighttp {
     const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
     if (!body.is_object()) return bad_request(response, request, "the body must be a JSON object");
     if (const auto error = frametop_monitors::service::set_plan(body); !error.empty()) {
+      if (error.starts_with(frametop_monitors::service::busy_prefix)) {
+        return service_unavailable(response, error.substr(frametop_monitors::service::busy_prefix.size()));  // nothing taken: ask again
+      }
       return bad_request(response, request, error);
     }
     send_response(response, frametop_monitors::service::state());

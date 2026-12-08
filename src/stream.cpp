@@ -4290,11 +4290,14 @@ namespace stream {
       session.display_power_guard.reset();
       if (session.frametop_monitors_hold) {
         // An end the host made puts the desk layout back at once if it's Frametop's last
-        // stream; a lost or unexplained one waits the grace for a resume.
+        // stream; a lost or unexplained one waits the grace for a resume, counted from when its
+        // client was last heard from (each control message moves pingTimeout on by ping_timeout), so
+        // the ping timeout and this teardown come out of the grace, not on top of it.
         using end_e = frametop_monitors::manager_t::end_e;
         frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ? end_e::lost :
                                                 session.ended_by_host.load(std::memory_order_acquire) ? end_e::clean :
-                                                                                                         end_e::ambiguous);
+                                                                                                         end_e::ambiguous,
+                                                session.pingTimeout - config::stream.ping_timeout);
       }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;

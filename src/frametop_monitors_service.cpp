@@ -117,6 +117,14 @@ namespace frametop_monitors::service {
             const auto hooks = current_host();
             return hooks.client_output ? hooks.client_output(uuid) : std::nullopt;
           };
+          host.display_write = [](const std::function<void()> &write) {
+            const auto hooks = current_host();
+            if (!hooks.display_write) {
+              write();
+              return true;
+            }
+            return hooks.display_write(write);
+          };
           s->manager = std::make_unique<manager_t>(*s->platform, s->store, schedule, manager_t::default_grace, log, host);
         }
         return s;
@@ -170,8 +178,8 @@ namespace frametop_monitors::service {
     host_hooks = std::move(host);
   }
 
-  void stream_ends(manager_t::end_e how) {
-    if (auto *manager = instance()->manager.get()) manager->stream_ends(how);
+  void stream_ends(manager_t::end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity) {
+    if (auto *manager = instance()->manager.get()) manager->stream_ends(how, last_activity);
   }
 
   void disconnected_monitor(const std::string &client_name) {
