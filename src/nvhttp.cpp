@@ -4975,6 +4975,23 @@ namespace nvhttp {
 
         if (synthetic_control == remote_session::control_e::disconnect_input ||
             synthetic_control == remote_session::control_e::disconnect_monitor) {
+          if (decision.ends_display) {
+            // A Frametop display:ID panel stopped on purpose (the headset off, its panel disconnected or
+            // put away): its client says so, so its stream's end is Frametop's clean exit for that client,
+            // and the desk layout doesn't wait the loss grace. Said first, so the teardown below (or one
+            // already under way) is judged as this client's going; then its display stream, if it still
+            // runs, ends as the host's. A stream killed without a word still gets the grace.
+            frametop_monitors::service::disconnected_monitor(request_client_identity.name);
+            if (const auto generation = remote_owner_generation(request_client_identity.uuid, remote_session::role_e::display)) {
+              (void) rtsp_stream::disconnect_remote_role_session(request_client_identity.uuid, remote_session::role_e::display, *generation, false);
+            }
+            const auto completion = *remote_session::successful_control_completion(synthetic_control);
+            tree.put("root.resume", 0);
+            tree.put("root.gamesession", 0);
+            tree.put("root.<xmlattr>.status_code", completion.status_code);
+            tree.put("root.<xmlattr>.status_message", std::string {completion.status_message});
+            return;
+          }
           if (decision.already_complete) {
             // Released already (its stream's end, with the disconnect settings on): Frametop's
             // clean exit still brings its desk layout back now.
@@ -5245,10 +5262,10 @@ namespace nvhttp {
           if (plan_use == display_use_e::hold_first) {
             launch_session->frametop_monitors_hold = frametop_monitors::service::hold(request_client_identity.name, &refused);
             if (!refused.empty()) {
-            tree.put("root.resume", 0);
-            tree.put("root.<xmlattr>.status_code", 503);
-            tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
-            return;
+              tree.put("root.resume", 0);
+              tree.put("root.<xmlattr>.status_code", 503);
+              tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+              return;
             }
           }
 #ifdef __linux__
@@ -5314,10 +5331,10 @@ namespace nvhttp {
           if (!launch_session->frametop_monitors_hold && plan_use != display_use_e::none) {
             launch_session->frametop_monitors_hold = frametop_monitors::service::hold(request_client_identity.name, &refused);
             if (!refused.empty()) {
-            tree.put("root.resume", 0);
-            tree.put("root.<xmlattr>.status_code", 503);
-            tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
-            return;
+              tree.put("root.resume", 0);
+              tree.put("root.<xmlattr>.status_code", 503);
+              tree.put("root.<xmlattr>.status_message", "Frametop's desk layout isn't safe yet (" + refused + "); try again");
+              return;
             }
 #if defined(_WIN32) || defined(__linux__)
             // The plan may just have changed the displays (Windows renumbers \\.\DISPLAYn).

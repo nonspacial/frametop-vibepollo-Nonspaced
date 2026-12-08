@@ -122,7 +122,11 @@ namespace frametop_monitors {
 
   int manager_t::holders() const {
     std::lock_guard lock {mutex_};
-    return holders_;
+    std::lock_guard events {events_mutex_};
+    // (a let-go still queued for the lock counts as gone)
+    return holders_ - static_cast<int>(std::count_if(events_.begin(), events_.end(), [](const stream_event_t &e) {
+             return e.release;
+           }));
   }
 
   bool manager_t::keeps_desk_layout() const {
@@ -325,6 +329,7 @@ namespace frametop_monitors {
   std::shared_ptr<void> manager_t::hold(std::string *refused, const std::string &client) {
     {
       std::lock_guard lock {mutex_};
+      drain_locked();  // (an end and a let-go before this one first)
       load_locked();
       if (platform_.keeps_desk_layout()) {
         auto why = refusal_locked();
@@ -409,6 +414,7 @@ namespace frametop_monitors {
     decltype(pause_) pause;
     {
       std::lock_guard lock {mutex_};
+      drain_locked();
       load_locked();
       ++generation_;  // no grace, recheck or end after this
       // The desk layout goes back; its record stays for the next start() unless no session
@@ -428,17 +434,61 @@ namespace frametop_monitors {
 
   void manager_t::stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity,
                               const std::shared_ptr<void> &hold) {
-    std::lock_guard lock {mutex_};
+    post_event({.release = false, .client = client_of(hold), .how = how, .last_activity = last_activity});
+  }
+
+  void manager_t::stream_ends_locked(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity,
+                                     const std::string &client) {
+    // Not one whose client said it's going (its panel's "Disconnect Monitor"): it ended on purpose, so its
+    // clean or unexplained end doesn't decide for the others (a launch of another client's that never
+    // streamed still waits the grace), and another stream's grace counts from that stream's own last
+    // packet. A lost one still waits the grace, as any lost end does.
+    if (!client.empty() && going_.contains(client)) {
+      if (how == end_e::lost) last_end_ = how;
+      return;
+    }
     last_end_ = how;
-    // The latest of the ended streams' clients: the session was alive until then. Not one whose client
-    // said it's going (its panel's "Disconnect Monitor"): it ended on purpose, and another stream's
-    // grace counts from that stream's own last packet.
-    if (const auto client = client_of(hold); !client.empty() && going_.contains(client)) return;
+    // The latest of the ended streams' clients: the session was alive until then.
     if (last_activity) last_activity_ = last_activity_ ? std::max(*last_activity_, *last_activity) : *last_activity;
+  }
+
+  void manager_t::post_event(stream_event_t event) {
+    {
+      std::lock_guard events {events_mutex_};
+      events_.push_back(std::move(event));
+    }
+    std::unique_lock lock {mutex_, std::try_to_lock};
+    if (!lock) {
+      if (schedule_) {
+        // (busy: a VR write's readback, say) taken in once it's free, never on the caller's thread
+        schedule_(std::chrono::milliseconds {0}, [this] {
+          std::lock_guard later {mutex_};
+          drain_locked();
+        });
+        return;
+      }
+      lock.lock();
+    }
+    drain_locked();
+  }
+
+  void manager_t::drain_locked() {
+    for (;;) {
+      stream_event_t event;
+      {
+        std::lock_guard events {events_mutex_};
+        if (events_.empty()) return;
+        event = std::move(events_.front());
+        events_.pop_front();
+      }
+      if (event.release) release_locked(event.client);
+      else stream_ends_locked(event.how, event.last_activity, event.client);
+    }
   }
 
   bool manager_t::let_go(const std::string &client) {
     std::lock_guard lock {mutex_};
+    drain_locked();
     if (!live_) return true;  // (the session's end under way, or none: it isn't this one's to release)
     // One panel going while another client's stream goes on (one not going itself): only that client
     // goes. Its monitor is released as any client's is, and the session, its desk record and its other
@@ -489,7 +539,10 @@ namespace frametop_monitors {
   }
 
   void manager_t::release(const std::string &client) {
-    std::lock_guard lock {mutex_};
+    post_event({.release = true, .client = client});
+  }
+
+  void manager_t::release_locked(const std::string &client) {
     holders_ = std::max(0, holders_ - 1);
     if (const auto it = held_by_.find(client); it != held_by_.end() && --it->second <= 0) held_by_.erase(it);
     const auto generation = ++generation_;
@@ -522,6 +575,7 @@ namespace frametop_monitors {
         // Inside the desktop's write boundary, before the lock: never in the middle of a composition.
         const bool ran = in_display_write([this, generation] {
           std::lock_guard lock {mutex_};
+          drain_locked();
           if (generation == generation_ && holders_ > 0) {
             apply_locked();
             write_vr_locked();
@@ -562,6 +616,7 @@ namespace frametop_monitors {
     ending_t ending;
     {
       std::lock_guard lock {mutex_};
+      drain_locked();
       if (!current()) return;  // a stream came since, or another end took over
       if (!platform_.keeps_desk_layout()) {
         // No desk layout here (Hyprland, Windows): what the plan changed goes back, and that's all.
@@ -773,7 +828,8 @@ namespace frametop_monitors {
 
   bool manager_t::desk_holds_locked(const std::vector<std::string> &waiting, const inventory_t &now, std::string *why) const {
     // The desk record as a whole topology (frametop_vr_topology.h), each entry checked whole: its place
-    // relative to the first one on, and its mode, scale, rotation and priority order as recorded.
+    // relative to the first one on, its mode, scale, rotation and priority order as recorded, and the
+    // recorded primary the primary.
     vr_topology_t desk;
     for (const auto &was : *desk_) {
       if (std::find(waiting.begin(), waiting.end(), was.id) != waiting.end()) continue;
@@ -782,6 +838,9 @@ namespace frametop_monitors {
       if (!was.on) continue;
       desk.exact[was.id] = was;
       if (desk.anchor.empty() && at) desk.anchor = was.id;
+      // The recorded primary, there and put back on: the desktop's primary again (priority 1), not only
+      // first of the recorded ones (an output the record doesn't have can hold priority 1 ahead of it).
+      if (was.primary && find(now.monitors, was.id)) desk.primary = was.id;
     }
     std::string failed;
     if (vr_topology_holds(desk, now, &failed)) return true;
@@ -980,6 +1039,7 @@ namespace frametop_monitors {
     // write after them never interleave with a Remote Monitor's composition.
     const bool ran = in_display_write([&] {
       std::lock_guard lock {mutex_};
+      drain_locked();
       load_locked();
       const auto now = platform_.inventory();
       if (!now) {
@@ -1210,6 +1270,7 @@ namespace frametop_monitors {
   std::string manager_t::set_vr_layout(vr_layout_t layout, vr_taken_e *taken) {
     if (!platform_.keeps_desk_layout()) return "Frametop's VR layout is for KDE Plasma (this host keeps no desk layout)";
     std::lock_guard lock {mutex_};
+    drain_locked();
     load_locked();
     // The seq counts within one boot of its sender: one from another boot (a reboot, its clock started
     // again) is never stale against this one's.
@@ -1417,6 +1478,7 @@ namespace frametop_monitors {
 
   json manager_t::state() {
     std::lock_guard lock {mutex_};
+    drain_locked();
     load_locked();
     const auto now = platform_.inventory();
     json monitors = json::array();

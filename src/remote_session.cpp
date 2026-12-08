@@ -312,8 +312,11 @@ namespace remote_session {
         break;
       case control_e::disconnect_monitor:
         result.permission = permission_e::terminate;
-        result.allowed = caller.may_terminate && (owner.role == role_e::monitor || owner.role == role_e::none);
+        // A client streaming one of the host's own displays says it's going the same way (Frametop's
+        // display:ID panel stopped on purpose): its display stream ends as the host's, nothing released.
+        result.allowed = caller.may_terminate && (owner.role == role_e::monitor || owner.role == role_e::none || owner.role == role_e::display);
         result.already_complete = result.allowed && owner.role == role_e::none;
+        result.ends_display = result.allowed && owner.role == role_e::display;
         break;
       case control_e::disconnect_input:
         result.permission = permission_e::terminate;
