@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 
+#include "src/frametop_client_heard.h"
 #include "src/frametop_monitors.h"
 #include "src/frametop_monitors_layout.h"
 #include "src/frametop_write_boundary.h"
@@ -3685,4 +3686,44 @@ TEST_F(FrametopVrLayout, AWriteAndItsRollbackStayWithinTheirBudget) {
   EXPECT_NE(manager.set_vr_layout(layout(true)), "") << "it didn't take";
   platform.each_read = nullptr;
   EXPECT_LE(clock - started, manager_t::vr_write_budget);
+}
+
+TEST(FrametopClientHeard, ENetsOwnDisconnectIsNotTheClientHeard) {
+  // The PC test: the Frame's last packet, then ENet's peer timeout 6.5 s later raises the disconnect.
+  using clock_t = std::chrono::steady_clock;
+  const clock_t::time_point launch {std::chrono::hours {1}};
+  client_heard_t heard;
+  EXPECT_FALSE(heard.last()) << "never started";
+  heard.start(launch);
+  heard.event(control_event_e::connected, launch + std::chrono::milliseconds {200});
+  const auto last_packet = launch + std::chrono::seconds {30};
+  heard.event(control_event_e::received, last_packet);
+  heard.event(control_event_e::none, last_packet + std::chrono::seconds {3});
+  heard.event(control_event_e::disconnected, last_packet + std::chrono::milliseconds {6500});
+  EXPECT_EQ(heard.last(), last_packet);
+}
+
+TEST_F(FrametopDeskLayout, ARestoreStartsFifteenSecondsAfterTheLastPacketNotTheDisconnect) {
+  // The client's last packet, ENet's disconnect 6.5 s later, then 1.2 s of teardown before the hold goes:
+  // the end starts 15 s after the last packet (7.3 s after the teardown), not 15 s after the disconnect.
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  client_heard_t heard;
+  heard.start(clock);
+  auto lease = manager.hold();
+  vr_layout();
+  clock += std::chrono::seconds {20};
+  heard.event(control_event_e::received, clock);  // its last packet
+  clock += std::chrono::milliseconds {6500};
+  heard.event(control_event_e::disconnected, clock);  // ENet's peer timeout
+  clock += std::chrono::milliseconds {1200};  // the teardown
+  manager.stream_ends(manager_t::end_e::ambiguous, heard.last());
+  lease.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::milliseconds {15000 - 6500 - 1200});
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
 }

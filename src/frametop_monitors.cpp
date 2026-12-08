@@ -471,7 +471,11 @@ namespace frametop_monitors {
         const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - *last_activity_);
         wait = std::clamp(grace_ - since, std::chrono::milliseconds {0}, grace_);
       }
-      log(std::string {"the last Frametop stream ended: "} + (desk_ ? "the desk layout comes" : "the monitors go") + " back " +
+      const auto heard_ago = last_activity_ ? " (its client last heard " +
+                                                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - *last_activity_).count()) +
+                                                " ms ago)" :
+                                              std::string {};
+      log(std::string {"the last Frametop stream ended"} + heard_ago + ": " + (desk_ ? "the desk layout comes" : "the monitors go") + " back " +
           (at_once ? std::string {"now"} : "in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()) + " ms" +
                                                (last_activity_ ? " (" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) +
                                                                    " s from its client's last word)" :
