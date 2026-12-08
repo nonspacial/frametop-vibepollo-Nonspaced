@@ -251,6 +251,7 @@ namespace stream {
       } cipher;
     } control;
     std::atomic_bool client_disconnected {false};
+    std::atomic_bool ended_by_host {false};
     std::mutex metadata_mutex;
     std::string device_name = "device";
     crypto::PERM permission = crypto::PERM::_allow_view;
@@ -281,6 +282,7 @@ namespace stream {
       return session.broadcast_ref->control_server.send(payload, session.control.peer);
     }
     void mark_client_disconnected(stream::session_t &session) { session.client_disconnected = true; }
+    void mark_ended_by_host(stream::session_t &session) { session.ended_by_host = true; }
     void join(stream::session_t &session) {
       drain_once(&session.broadcast_ref->control_server);
       require(session.controlEnd.raised, "join must observe control completion");
@@ -331,7 +333,12 @@ namespace rtsp_stream {
   }
 }
 namespace config { struct { bool remote_monitor_disconnect_on_client_disconnect = false; } video; }
+// Frametop's monitor plan is outside this fixture: no client's virtual monitor is a session's.
+namespace frametop_monitors::service {
+  bool session_owns_virtual_monitor(const std::string &) { return false; }
+}
 namespace nvhttp {
+  std::string paired_client_name(std::string_view uuid) { return std::string {uuid}; }
   std::mutex lifecycle_mutex;
   std::mutex &stream_lifecycle_mutex() { return lifecycle_mutex; }
   std::optional<std::uint64_t> remote_owner_generation(const std::string &, remote_session::role_e) { return std::nullopt; }
@@ -416,6 +423,7 @@ int main(int argc, char **argv) {
       proc::proc._app.terminate_on_pause = name == "configured_termination";
       require(nvhttp::disconnect_client("target"), "Devices route did not report disconnect");
       require(session.client_disconnected && session.joined, "Devices disconnect must retain bookkeeping and join");
+      require(session.ended_by_host, "Devices disconnect is the host's end, not a lost client");
       f.completed(true);
       if (name == "configured_termination") {
         require(proc::proc.terminations == 1 && proc::proc.pause_continued == 0,
@@ -481,6 +489,7 @@ int main(int argc, char **argv) {
       require(effects.empty() && !session.controlEnd.raised, "ordinary update must not teardown transport");
     } else if (name == "administrative_revoke") {
       require(rtsp_stream::disconnect_client_sessions("target"), "default disconnect did not stop target");
+      require(session.ended_by_host, "administrative disconnect is the host's end, not a lost client");
       f.completed(false);
     } else if (name == "encrypted_legacy" || name == "encrypted_v2" || name == "encryption_failure") {
       session.config.controlProtocolType = 13;

@@ -83,6 +83,7 @@ void graceful_stop(session_t &) {}
 constexpr int START_PACING_REJECTED=2;
 inline std::atomic_int running_sessions=0,teardown_sessions=0;
 void mark_client_disconnected(session_t &) {}
+void mark_ended_by_host(session_t &) {}
 bool uuid_match(session_t &,std::string_view){return false;}
 template<class Role> bool remote_role_match(session_t &,Role,std::optional<std::uint64_t>){return false;}
 struct cleanup_reservation_t {cleanup_reservation_t() {if(host_stream_control::local().terminal) terminal_entered=true;} ~cleanup_reservation_t() {}};

@@ -75,6 +75,7 @@ program = r'''
 #include <thread>
 #include <cstdio>
 #include "src/control_peer_timeout.h"
+#include "src/frametop_client_heard.h"
 using namespace std::literals;
 struct logger_t { template<class T> logger_t &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) logger_t {}
@@ -159,6 +160,8 @@ struct session_t {
   std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
   std::chrono::steady_clock::time_point pingTimeout {};
   std::atomic_bool client_disconnected {false};
+  std::atomic_bool transport_lost {false};
+  frametop_monitors::client_heard_t client_heard;
   struct { ENetPeer *peer = nullptr; std::uint32_t enet_recv_baseline = 0; std::string expected_peer_address; } control;
   struct { int controlProtocolType = 0; } config;
   int input = 0;
@@ -202,6 +205,8 @@ void connect(stream::control_server_t &server, stream::session_t &session, ENetP
   auto after = std::chrono::steady_clock::now();
   assert(session.pingTimeout >= before + config::stream.ping_timeout);
   assert(session.pingTimeout <= after + config::stream.ping_timeout);
+  // The same CONNECT counts as the client heard (Frametop's grace starts from it).
+  assert(session.client_heard.last() && *session.client_heard.last() >= before && *session.client_heard.last() <= after);
 }
 // Run a pending, matched CONNECT while a real apply owns the writer gate.
 // The CV pause orders every remaining mutable config access in this fixture;
@@ -333,9 +338,11 @@ int main() {
   server.iterate(0ms);
   assert(rejected.calls == 0 && !rejected.connected);
   first.pingTimeout = std::chrono::steady_clock::now() - 1s;
+  const auto heard_before_receive = *first.client_heard.last();
   next_event = {ENET_EVENT_TYPE_RECEIVE, &p1, 0, new ENetPacket {nullptr, 0}};
   server.iterate(0ms);
   assert(callbacks == 1 && first.pingTimeout >= std::chrono::steady_clock::now() + 9s);
+  assert(*first.client_heard.last() >= heard_before_receive); // a packet is the client heard
   assert(p1.calls == 0);
   // A large ENet retry window never replaces the independent ping deadline.
   const auto deadline = second.pingTimeout;
@@ -346,6 +353,7 @@ int main() {
   stream::reap_sessions(&server, deadline + 1ns);
   assert(second.state == stream::session::state_e::STOPPING);
   assert(second.shutdown_event->value && second.client_disconnected && second.controlEnd.value);
+  assert(second.transport_lost); // no answer to pings: the stream was lost
   assert(!p2.connected && p3.connected);
   assert(!server._peer_to_session->contains(&p2));
   // An explicit host stop is immediate even with the configured retry window.
@@ -357,6 +365,7 @@ int main() {
   assert(input_resets == resets + 1); // repeated stop is idempotent
   stream::reap_sessions(&server, deadline);
   assert(!p3.connected && third.controlEnd.value && server._sessions->size() == 1);
+  assert(!third.transport_lost); // a host stop is never a lost transport
   // Preserve Vibepollo's first-stop ownership and graceful termination branch.
   assert(termination_sends == 0 && control_flushes == 0);
   {
@@ -373,8 +382,10 @@ int main() {
     assert(!graceful_peer.connected && graceful.controlEnd.value);
   }
   // A peer's explicit disconnect also stops immediately rather than waiting.
+  const auto heard_before_disconnect = *first.client_heard.last();
   next_event = {ENET_EVENT_TYPE_DISCONNECT, &p1, 0, nullptr};
   server.iterate(0ms);
+  assert(*first.client_heard.last() == heard_before_disconnect); // ENet's disconnect is never the client
   assert(first.state == stream::session::state_e::STOPPING && first.shutdown_event->value && first.client_disconnected);
   stream::reap_sessions(&server, first.pingTimeout - 1s);
   assert(!p1.connected && first.controlEnd.value && server._sessions->empty());
