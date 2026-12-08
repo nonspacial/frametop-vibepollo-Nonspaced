@@ -4307,7 +4307,8 @@ namespace stream {
         frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ? end_e::lost :
                                                 session.ended_by_host.load(std::memory_order_acquire) ? end_e::clean :
                                                                                                          end_e::ambiguous,
-                                                session.client_heard.last());
+                                                session.client_heard.last(),
+                                                session.frametop_monitors_hold);
       }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;

@@ -43,7 +43,7 @@ namespace confighttp {
   }
 
   // Body: {"real_monitors": bool, "monitors": {"<id>": {"x", "y"}}, "virtual": {"<client name>": {"x", "y"}},
-  // "off": ["<id>"], "seq": n}, Frametop's VR layout in KDE's logical units (frametop_vr_layout.h),
+  // "off": ["<id>"], "seq": n, "virtual_off": ["<client name>"]}, Frametop's VR layout in KDE's logical units (frametop_vr_layout.h),
   // written as given while it's in force, else kept for the next connect. Authorised as the plan is (frametop_monitors::scope_path):
   // the token Frametop already has. Answers the state after it.
   void postFrametopLayout(resp_https_t response, req_https_t request) {
@@ -55,7 +55,8 @@ namespace confighttp {
     std::string taken;
     if (const auto error = frametop_monitors::service::set_vr_layout(body, &taken); !error.empty()) {
       if (error.starts_with(frametop_monitors::service::busy_prefix)) {
-        return service_unavailable(response, error.substr(frametop_monitors::service::busy_prefix.size()));  // nothing kept: ask again
+        // nothing kept, or a monitor shown again not placed yet (its seq not taken): ask again
+        return service_unavailable(response, error.substr(frametop_monitors::service::busy_prefix.size()));
       }
       return bad_request(response, request, error);  // not kept: it won't happen later
     }
