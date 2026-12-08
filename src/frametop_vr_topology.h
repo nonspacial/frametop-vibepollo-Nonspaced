@@ -22,6 +22,9 @@
  *   (`vr_moved`, the off-transition), which go back as the desk record has them; a real monitor
  *   moved by hand in KDE since stays where it is. Virtual outputs go where it says (placed against
  *   the desk record by Frametop).
+ * - Whatever the switch, a virtual monitor it puts away (`virtual_off`, its panel hidden: #23) is off, so
+ *   the monitors placed where it was never land on it; any other virtual output it doesn't name keeps its
+ *   live place.
  * - The desktop keeps a real monitor on: if the topology would turn every one off, the primary (else
  *   the first one on) stays on where it is (`kept_on`), unless a virtual output stays on and the real
  *   monitors are off for hidden panels (the switch on, `hidden`: Frametop's #23, every real monitor's
@@ -240,6 +243,15 @@ namespace frametop_monitors {
         out.pending[client] = p;
       }
     }
+    // Put away (its panel hidden): off, while its client still has an output (one released has none).
+    for (const auto &client : layout.virtual_off) {
+      const auto output = in.output_of ? in.output_of(client) : std::nullopt;
+      const auto *m = output ? find_in(in.live.virtual_outputs, *output) : nullptr;
+      if (!m || named.contains(*output)) continue;
+      if (m->on) out.outputs[*output] = {false, {}};
+      out.clients[*output] = client;
+      named.insert(*output);
+    }
     for (const auto &m : in.live.virtual_outputs) {
       if (const auto live = named.contains(m.id) ? std::nullopt : on_at(&m)) out.outputs[m.id] = {true, in_frame(*live)};
     }
@@ -307,7 +319,7 @@ namespace frametop_monitors {
     }
     for (const auto &[id, o] : topology.outputs) {
       const auto *m = monitor(id);
-      bool holds = m && m->on == o.on;
+      bool holds = m ? m->on == o.on : !o.on;  // (one off that's gone since, a virtual one released, is off)
       if (holds && o.on) {
         const auto at = live_place(*m);
         const vr_point_t d = at ? vr_point_t {at->x - (o.at.x + topology.offset.x), at->y - (o.at.y + topology.offset.y)} : vr_point_t {};

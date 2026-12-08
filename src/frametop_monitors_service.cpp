@@ -162,15 +162,15 @@ namespace frametop_monitors::service {
     return manager && is_frametop_client(client_name) && manager->session_owns_virtual_monitors();
   }
 
-  std::shared_ptr<void> hold(std::string *refused) {
+  std::shared_ptr<void> hold(const std::string &client_name, std::string *refused) {
     auto *manager = instance()->manager.get();
-    return manager ? manager->hold(refused) : nullptr;
+    return manager ? manager->hold(refused, client_name) : nullptr;
   }
 
   std::shared_ptr<void> hold_virtual_monitor(const std::string &client_name, std::string *refused) {
     auto *manager = instance()->manager.get();
     if (!manager || !manager->keeps_desk_layout() || !is_frametop_client(client_name)) return nullptr;
-    return manager->hold(refused);
+    return manager->hold(refused, client_name);
   }
 
   void set_host(manager_t::host_t host) {
@@ -178,13 +178,14 @@ namespace frametop_monitors::service {
     host_hooks = std::move(host);
   }
 
-  void stream_ends(manager_t::end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity) {
-    if (auto *manager = instance()->manager.get()) manager->stream_ends(how, last_activity);
+  void stream_ends(manager_t::end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity,
+                   const std::shared_ptr<void> &hold) {
+    if (auto *manager = instance()->manager.get()) manager->stream_ends(how, last_activity, hold);
   }
 
-  void disconnected_monitor(const std::string &client_name) {
+  bool disconnected_monitor(const std::string &client_name) {
     auto *manager = instance()->manager.get();
-    if (manager && is_frametop_client(client_name)) manager->let_go();
+    return manager && is_frametop_client(client_name) && manager->let_go(client_name);
   }
 
   manager_t::display_use_e display_use(const std::string &id) {
@@ -219,13 +220,15 @@ namespace frametop_monitors::service {
     if (!layout) return error;
     // Each virtual monitor's paired client, without the manager's lock (the pairing list's own);
     // the connector it has is looked up at each write.
-    if (const auto hooks = current_host(); hooks.frametop_clients && !layout->virtual_monitors.empty()) {
+    if (const auto hooks = current_host(); hooks.frametop_clients && (!layout->virtual_monitors.empty() || !layout->virtual_off.empty())) {
       const auto clients = hooks.frametop_clients().value("clients", nlohmann::json::object());
-      for (const auto &[name, p] : layout->virtual_monitors) {
+      const auto look_up = [&](const std::string &name) {
         if (clients.contains(name) && clients[name].value("uuid", nlohmann::json {}).is_string()) {
           layout->clients[name] = clients[name]["uuid"].get<std::string>();
         }
-      }
+      };
+      for (const auto &[name, p] : layout->virtual_monitors) look_up(name);
+      for (const auto &name : layout->virtual_off) look_up(name);  // (put away: its output, if it has one, goes off)
     }
     manager_t::vr_taken_e how = manager_t::vr_taken_e::written;
     const auto write = [&] {

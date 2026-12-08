@@ -4998,8 +4998,10 @@ namespace nvhttp {
             tree.put("root.<xmlattr>.status_message", "Remote session generation is no longer owned by this caller");
             return;
           }
-          // A Frametop session's virtual monitor: only the session's end releases it, with its
-          // cleanup and the desk layout; this stops its stream and asks for that end.
+          // A Frametop session's virtual monitor: when Frametop is going, only the session's end
+          // releases it, with its cleanup and the desk layout; this stops its stream and asks for that
+          // end. One panel going while another of Frametop's streams goes on (its panel hidden) is
+          // released below as any client's is, and the session carries on.
           const bool session_owns = role == remote_session::role_e::monitor &&
                                     frametop_monitors::service::session_owns_virtual_monitor(request_client_identity.name);
           (void) rtsp_stream::disconnect_remote_role_session(
@@ -5008,8 +5010,7 @@ namespace nvhttp {
             *generation,
             false
           );
-          if (session_owns) {
-            frametop_monitors::service::disconnected_monitor(request_client_identity.name);
+          if (session_owns && frametop_monitors::service::disconnected_monitor(request_client_identity.name)) {
             const auto completion = *remote_session::successful_control_completion(synthetic_control);
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", completion.status_code);
@@ -5242,7 +5243,7 @@ namespace nvhttp {
           // A connect that couldn't make the desk layout safe (KDE) refuses the launch, with nothing changed.
           std::string refused;
           if (plan_use == display_use_e::hold_first) {
-            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(&refused);
+            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(request_client_identity.name, &refused);
             if (!refused.empty()) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
@@ -5311,7 +5312,7 @@ namespace nvhttp {
 #endif
           launch_session->remote_capture_output = *output;
           if (!launch_session->frametop_monitors_hold && plan_use != display_use_e::none) {
-            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(&refused);
+            launch_session->frametop_monitors_hold = frametop_monitors::service::hold(request_client_identity.name, &refused);
             if (!refused.empty()) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);

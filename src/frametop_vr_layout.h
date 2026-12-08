@@ -15,7 +15,8 @@
  *    "boot": "6c1f...",                                           optional: the sender's boot; seq counts within one
  *    "anchor": {"id": "HDMI-A-1", "x": 1920, "y": 1271},          the real monitor its frame is anchored on
  *    "primary": "HDMI-A-1",                                       optional: the primary (an id, or a virtual monitor's client)
- *    "hidden": ["DP-2"]}                                          optional: those of `off` whose panels are hidden
+ *    "hidden": ["DP-2"],                                          optional: those of `off` whose panels are hidden
+ *    "virtual_off": ["frametop-pc-3"]}                            optional: virtual monitors put away (panel hidden), by client
  * Places are final, in KDE's logical units, in one frame: the anchor's place in it says where the
  * anchor is, and every place is written at the anchor's live place plus its difference from it,
  * so KDE moving the whole desktop to keep 0,0 never mixes frames. Without an anchor (or with it
@@ -86,6 +87,10 @@ namespace frametop_monitors {
     /// they have none: while one is, a live virtual output keeps the desktop on, and every real
     /// monitor may be off.
     std::vector<std::string> hidden;
+    /// Frametop's virtual monitors put away while their panels are hidden (#23), by client name: an output
+    /// one still has is off in the topology and left out of a composition, whatever the switch, so the
+    /// monitors placed where it was never land on it. Shown again, it's in `virtual_monitors` again.
+    std::vector<std::string> virtual_off;
   };
 
   /// The route's path, and the path its token must be scoped for: the monitors plan's. Frametop's
@@ -216,6 +221,23 @@ namespace frametop_monitors {
         out.hidden.push_back(id.get<std::string>());
       }
     }
+    if (body.contains("virtual_off")) {
+      if (!body["virtual_off"].is_array()) {
+        if (error) *error = "virtual_off is a list of client names";
+        return std::nullopt;
+      }
+      for (const auto &name : body["virtual_off"]) {
+        if (!name.is_string() || !vr_layout_detail::name_ok(name.get<std::string>())) {
+          if (error) *error = "virtual_off is a list of client names";
+          return std::nullopt;
+        }
+        if (out.virtual_monitors.contains(name.get<std::string>())) {
+          if (error) *error = name.get<std::string>() + " is both placed and put away";
+          return std::nullopt;
+        }
+        out.virtual_off.push_back(name.get<std::string>());
+      }
+    }
     for (const auto &id : out.off) {
       if (out.monitors.contains(id)) {
         if (error) *error = id + " is both placed and off";
@@ -258,6 +280,10 @@ namespace frametop_monitors {
         physical.insert(id);
         if (layout->complete) node.primary = id == layout->primary;
       } else {
+        // A virtual monitor put away (its panel hidden): left out, so the writer doesn't turn it on.
+        if (!node.preexisting && std::find(layout->virtual_off.begin(), layout->virtual_off.end(), node.label) != layout->virtual_off.end()) {
+          continue;
+        }
         // A virtual node: at its connector's live place (one the layout doesn't name keeps where it
         // is), else by its client's name (one being made).
         const auto output = output_of ? output_of(node) : std::nullopt;

@@ -1628,24 +1628,54 @@ TEST_F(FrametopDeskLayout, ALostOrUnexplainedLastStreamWaitsTheGrace) {
 }
 
 TEST_F(FrametopDeskLayout, AnUnexplainedEndAfterFrametopSaidItsGoingIsAtOnce) {
+  // Only the final "Disconnect Monitor" (no other client's stream left) says Frametop is going: the
+  // headset off, each panel's stream stopped and let go, their teardowns racing their requests.
   auto manager = make();
-  auto lease = manager.hold();
-  auto other = manager.hold();
-  manager.let_go();  // a "Disconnect Monitor": Frametop is going
-  manager.stream_ends(manager_t::end_e::ambiguous);
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  auto other = manager.hold(nullptr, "frametop-pc-3");
+  EXPECT_FALSE(manager.let_go("frametop-pc-2")) << "another client's stream goes on: only this one goes";
+  EXPECT_TRUE(manager.let_go("frametop-pc-3")) << "the last client: Frametop is going (pc-2's hold is still going)";
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, lease);
   lease.reset();
-  manager.stream_ends(manager_t::end_e::ambiguous);
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, other);
   other.reset();
   ASSERT_FALSE(timers.pending.empty());
   EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0});
   manager.stream_ends(manager_t::end_e::lost);  // but a lost one still waits
   timers.pending.clear();
-  lease = manager.hold();
-  manager.let_go();
-  manager.stream_ends(manager_t::end_e::lost);
+  lease = manager.hold(nullptr, "frametop-pc-2");
+  EXPECT_TRUE(manager.let_go("frametop-pc-2"));
+  manager.stream_ends(manager_t::end_e::lost, std::nullopt, lease);
   lease.reset();
   ASSERT_EQ(timers.pending.size(), 1u);
   EXPECT_EQ(timers.pending[0].first, manager_t::default_grace);
+}
+
+TEST_F(FrametopDeskLayout, OnePanelsDisconnectLeavesTheOtherStreamsLossItsGrace) {
+  // Panel A hidden (its "Disconnect Monitor") while B streams; later B's stream is lost to ENet's own
+  // timeout. Frametop never said it's going: B's end gets the grace, from B's own last packet.
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  auto a = manager.hold(nullptr, "frametop-pc-2");
+  auto b = manager.hold(nullptr, "frametop-pc-3");
+  vr_layout();
+  EXPECT_FALSE(manager.let_go("frametop-pc-2")) << "B goes on: only A goes, its monitor released as any client's";
+  manager.stream_ends(manager_t::end_e::ambiguous, clock, a);  // A's teardown
+  a.reset();
+  EXPECT_TRUE(timers.pending.empty()) << "the session carries on";
+  EXPECT_TRUE(manager.session_owns_virtual_monitors());
+  EXPECT_TRUE(flag_on_disk()) << "and its desk record";
+  clock += std::chrono::seconds {60};
+  const auto b_last = clock;  // B's last packet, a minute later
+  clock += std::chrono::seconds {10};  // ENet's timeout, the teardown
+  manager.stream_ends(manager_t::end_e::ambiguous, b_last, b);
+  b.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::seconds {5}) << "15 s from B's own last packet, not at once";
+  EXPECT_FALSE(desk_is_back());
 }
 
 TEST_F(FrametopDeskLayout, OnlyALiveSessionOwnsItsVirtualMonitors) {
@@ -1931,6 +1961,11 @@ TEST(FrametopVrLayoutRoute, TheBodyAndItsRefusals) {
   ASSERT_TRUE(hidden) << error;
   EXPECT_EQ(hidden->hidden, std::vector<std::string> {"A"}) << "Frametop #23: off because its panel's hidden";
   EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"monitors": {}, "off": ["A"], "hidden": ["B"]})"), &error)) << "only one it turns off";
+  const auto away = vr_layout_from_json(json::parse(R"({"virtual": {"frametop-pc-3": {"x": 0, "y": 0}}, "virtual_off": ["frametop-pc-2"]})"), &error);
+  ASSERT_TRUE(away) << error;
+  EXPECT_EQ(away->virtual_off, std::vector<std::string> {"frametop-pc-2"}) << "Frametop #23: a virtual monitor put away";
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {"v": {"x": 0, "y": 0}}, "virtual_off": ["v"]})"), &error)) << "placed and put away";
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {}, "virtual_off": "v"})"), &error));
   for (const auto *bad : {R"([])", R"({})", R"({"monitors": {"A": {"x": 1.5, "y": 0}}})", R"({"monitors": {"A": {"x": 0}}})",
                           R"({"monitors": {"A": {"x": 0, "y": 0}}, "off": ["A"]})", R"({"monitors": {}, "off": "A"})",
                           R"({"monitors": {"A B": {"x": 0, "y": 0}}})", R"({"virtual": {"v": {"x": 99999999, "y": 0}}})",
@@ -2566,6 +2601,129 @@ TEST_F(FrametopVrLayout, AVirtualMonitorTheLayoutDoesntNameKeepsItsLivePlace) {
     return n.id == "u2";
   });
   EXPECT_EQ((std::pair {named->x, named->y}), (std::pair {326, 0}));
+}
+
+TEST_F(FrametopVrLayout, AVirtualMonitorHiddenThenShownWithAnotherInItsRow) {
+  // The PC's row A | Virtual-1 | Virtual-2 with the switch on. Virtual-1's panel hidden: its stream
+  // stops, the row closes up (Virtual-2 where Virtual-1 was) and the layout puts it away. Virtual-1 goes
+  // off, never under Virtual-2; its client's "Disconnect Monitor" releases it while Virtual-2 streams,
+  // and the session carries on. Shown again, a new stream makes it, and the row opens back out.
+  auto v2 = monitor("Virtual-2", true);
+  v2.place = {{"x", 7680}, {"y", 0}};
+  platform.now.virtual_outputs.push_back(v2);
+  client_outputs["u3"] = "Virtual-2";
+  auto manager = make();
+  auto stream_1 = manager.hold(nullptr, "frametop-pc-2");
+  auto stream_2 = manager.hold(nullptr, "frametop-pc-3");
+  vr_layout_t row;
+  row.real_monitors = true;
+  row.monitors["A"] = {0, 0};
+  row.off = {"B"};
+  row.virtual_monitors["frametop-pc-2"] = {2560, 0};
+  row.virtual_monitors["frametop-pc-3"] = {5120, 0};
+  row.clients = {{"frametop-pc-2", "u2"}, {"frametop-pc-3", "u3"}};
+  ASSERT_EQ(manager.set_vr_layout(row), "");
+  ASSERT_EQ(rel("Virtual-1"), (json {{"x", 2560}, {"y", 0}}));
+  ASSERT_EQ(rel("Virtual-2"), (json {{"x", 5120}, {"y", 0}}));
+
+  // Hidden: the layout first (Frametop's order), Virtual-1 put away and Virtual-2 closed up into its place.
+  auto closed = row;
+  closed.virtual_monitors.erase("frametop-pc-2");
+  closed.virtual_monitors["frametop-pc-3"] = {2560, 0};
+  closed.virtual_off = {"frametop-pc-2"};
+  ASSERT_EQ(manager.set_vr_layout(closed), "");
+  EXPECT_FALSE(platform.get("Virtual-1").on) << "put away: off, not left on under Virtual-2";
+  EXPECT_EQ(rel("Virtual-2"), (json {{"x", 2560}, {"y", 0}}));
+  // A composition meanwhile (another monitor made or released) leaves it out, so it isn't turned on.
+  using remote_display_topology::node_t;
+  std::vector<node_t> nodes(3);
+  nodes[0].id = nodes[0].device_id = "A", nodes[0].physical = nodes[0].active = nodes[0].preexisting = true;
+  nodes[1].id = "u2", nodes[1].label = "frametop-pc-2", nodes[1].active = true;
+  nodes[2].id = "u3", nodes[2].label = "frametop-pc-3", nodes[2].active = true;
+  const auto composed = with_vr_layout(nodes, manager.vr_layout_in_force(), [this](const node_t &n) -> std::optional<std::string> {
+    const auto it = client_outputs.find(n.id);
+    return it == client_outputs.end() ? std::nullopt : std::optional<std::string> {it->second};
+  });
+  EXPECT_TRUE(std::none_of(composed.begin(), composed.end(), [](const node_t &n) {
+    return n.id == "u2";
+  })) << "the put-away monitor isn't composed";
+
+  // Its stream's "Disconnect Monitor": Virtual-2 still streams, so only its client goes, and nvhttp
+  // releases its monitor as any client's (here: the output gone).
+  EXPECT_FALSE(manager.let_go("frametop-pc-2"));
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, stream_1);
+  stream_1.reset();
+  std::erase_if(platform.now.virtual_outputs, [](const monitor_t &m) {
+    return m.id == "Virtual-1";
+  });
+  client_outputs.erase("u2");
+  EXPECT_TRUE(timers.pending.empty()) << "the session carries on";
+  EXPECT_TRUE(flag_on_disk());
+  EXPECT_EQ(manager.set_vr_layout(closed), "") << "written again with the put-away monitor gone";
+
+  // Shown again: the layout names it again (pending, not made yet), then its stream makes it (appended by
+  // the composition) and the layout sent once it's live puts it back in the row.
+  ASSERT_EQ(manager.set_vr_layout(row), "") << "a pending virtual monitor: taken";
+  EXPECT_EQ(rel("Virtual-2"), (json {{"x", 5120}, {"y", 0}})) << "the row open again";
+  stream_1 = manager.hold(nullptr, "frametop-pc-2");
+  auto v1 = monitor("Virtual-1", true);
+  v1.place = {{"x", 10240}, {"y", 0}};
+  platform.now.virtual_outputs.push_back(v1);
+  client_outputs["u2"] = "Virtual-1";
+  ASSERT_EQ(manager.set_vr_layout(row), "");
+  EXPECT_TRUE(platform.get("Virtual-1").on);
+  EXPECT_EQ(rel("Virtual-1"), (json {{"x", 2560}, {"y", 0}}));
+  EXPECT_EQ(rel("Virtual-2"), (json {{"x", 5120}, {"y", 0}}));
+}
+
+TEST_F(FrametopVrLayout, AVirtualMonitorPutAwayButKeptStaysOffUntilShown) {
+  // Its client's release didn't happen (the last stream's, or one retained for retry): the layout alone
+  // keeps it off, and the one that shows it again doesn't turn it on behind the stream's own composition.
+  auto manager = make();
+  auto lease = manager.hold();
+  auto l = layout(true);
+  l.virtual_monitors.erase("frametop-pc-2");
+  l.virtual_off = {"frametop-pc-2"};
+  ASSERT_EQ(manager.set_vr_layout(l), "");
+  EXPECT_FALSE(platform.get("Virtual-1").on);
+  EXPECT_EQ(manager.set_vr_layout(l), "") << "it holds: off";
+  ASSERT_EQ(manager.set_vr_layout(layout(true)), "") << "shown again: pending, for the stream's composition";
+  const auto in_force = manager.vr_layout_in_force();
+  ASSERT_TRUE(in_force);
+  EXPECT_TRUE(in_force->virtual_off.empty());
+}
+
+TEST_F(FrametopVrLayout, AShownMonitorNotPlacedInTheSecondWriteIsAskedAgain) {
+  // B's panel shown again: the layout places B, the plan turns B on, and the second write places it. KWin
+  // refuses that placement: not "written", and the seq not taken, so Frametop's retry of the same send is.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  auto hidden = layout(true);
+  hidden.seq = 5;
+  ASSERT_EQ(manager.set_vr_layout(hidden), "");
+  ASSERT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", true}}}, {"B", {{"on", false}}}}}, {"others_off", true}}), "");
+  ASSERT_FALSE(platform.get("B").on);
+  ASSERT_EQ(manager.set_plan(controlled()), "");  // shown: the plan turns B on (no stream of it yet)...
+  platform.get("B").on = false;  // (...at its stream's hold: still off when the layout comes)
+  platform.get("B").place = json::object();
+  auto shown = layout();
+  shown.seq = 6;
+  platform.refuse_when = [this](const std::vector<target_t> &targets) {
+    const bool b_on_now = platform.get("B").on;
+    return b_on_now && std::any_of(targets.begin(), targets.end(), [](const target_t &t) {
+      return t.id == "B" && t.on;
+    }) ? std::string {"B can't go there"} : std::string {};
+  };
+  manager_t::vr_taken_e taken = manager_t::vr_taken_e::stale;
+  const auto error = manager.set_vr_layout(shown, &taken);
+  EXPECT_TRUE(error.starts_with(manager_t::busy)) << "asked again, not written: " << error;
+  platform.refuse_when = nullptr;
+  taken = manager_t::vr_taken_e::stale;
+  EXPECT_EQ(manager.set_vr_layout(shown, &taken), "");
+  EXPECT_EQ(taken, manager_t::vr_taken_e::written) << "the same seq taken now";
+  EXPECT_TRUE(platform.get("B").on);
+  EXPECT_EQ(rel("B"), B_VR);
 }
 
 TEST_F(FrametopVrLayout, TheNamedPrimaryIsMadeAndChecked) {

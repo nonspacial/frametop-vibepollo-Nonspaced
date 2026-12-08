@@ -63,6 +63,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -206,15 +207,20 @@ namespace frametop_monitors {
     /// request lock, so it never waits for a restore. hold() checks again, authoritatively.
     std::string launch_refusal() const;
 
-    /// A Frametop stream (a display, or on KDE a virtual monitor): the plan applies while any
-    /// hold lives, and for the grace after. The first one of a session is Frametop's connect (see
-    /// above). It never removes a virtual monitor: one may be the monitor its launch resumes.
-    /// nullptr, with *refused, when the connect is refused: nothing changed; try again later.
-    std::shared_ptr<void> hold(std::string *refused = nullptr);
+    /// A Frametop stream (a display, or on KDE a virtual monitor) of paired client `client` ("": not
+    /// said): the plan applies while any hold lives, and for the grace after. The first one of a
+    /// session is Frametop's connect (see above). It never removes a virtual monitor: one may be the
+    /// monitor its launch resumes. nullptr, with *refused, when the connect is refused: nothing
+    /// changed; try again later.
+    std::shared_ptr<void> hold(std::string *refused = nullptr, const std::string &client = {});
 
-    /// Frametop said it's going ("Disconnect Monitor"): with no hold left the session ends now,
-    /// else when its last stream does, unless that one is lost. Asks put_back(), never does it.
-    void let_go();
+    /// `client`'s "Disconnect Monitor" (its panel let go). True: Frametop is going (no stream of a
+    /// client that isn't going itself is left, or no client said), so with no hold left the session ends
+    /// now, else when its last stream does, unless that one is lost; its end releases the virtual
+    /// monitors (and true too while there's no live session). False: another client's stream goes on,
+    /// so only this client goes: the caller releases its monitor as for any client, and the session
+    /// carries on. Asks put_back(), never does it.
+    bool let_go(const std::string &client = {});
 
     /// Whether a Frametop session here owns its virtual monitors (live, or ending): then only
     /// put_back() releases them, not the paths that would for another client.
@@ -231,7 +237,9 @@ namespace frametop_monitors {
     /// `last_activity`: when its client was last heard from (on the steady clock). A grace counts
     /// from there, so the time it took to tell the client was gone (a ping timeout) and to tear the
     /// stream down counts toward it; none: from the stream's end.
-    void stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity = std::nullopt);
+    /// `hold`: the stream's own hold (its client: one that said it's going doesn't move the grace's start).
+    void stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity = std::nullopt,
+                     const std::shared_ptr<void> &hold = nullptr);
 
     /// Whether a hold here records and restores the desk layout (KDE Plasma).
     bool keeps_desk_layout() const;
@@ -260,7 +268,7 @@ namespace frametop_monitors {
     std::string set_plan(const nlohmann::json &body);
 
     /// How set_plan's answer starts when the desktop's write boundary stayed busy (nothing changed:
-    /// ask again).
+    /// ask again), and set_vr_layout's when it should be asked again (see there).
     static constexpr std::string_view busy = "busy: ";
 
     /// What set_vr_layout did with a layout it took.
@@ -276,7 +284,9 @@ namespace frametop_monitors {
 
     /// Frametop's VR layout (POST /api/frametop/layout), each virtual monitor's paired client in
     /// `clients`. Written now while the VR layout is in force, else kept for the next connect. ""
-    /// with *taken when taken, else why not: one whose write failed is not kept.
+    /// with *taken when taken, else why not: one whose write failed is not kept. One whose places took
+    /// but a monitor the plan then turned on isn't placed is kept in force, its seq not taken, and the
+    /// answer starts with `busy`, so the same send asked again is written.
     std::string set_vr_layout(vr_layout_t layout, vr_taken_e *taken = nullptr);
 
     /// The VR layout the Remote Monitor composition takes while it's in force (with_vr_layout), as
@@ -305,7 +315,9 @@ namespace frametop_monitors {
 
   private:
     void log(const std::string &line) const;
-    void release();
+    void release(const std::string &client);
+    /// The client a hold of this manager's was taken for ("": not said, or not one of its holds).
+    std::string client_of(const std::shared_ptr<void> &hold) const;
     /// Asks put_back() for `generation` after `after`.
     void restore_later_locked(std::uint64_t generation, std::chrono::milliseconds after);
     /// False when the store couldn't write it.
@@ -436,6 +448,8 @@ namespace frametop_monitors {
     // What other owners' runs left to put back ({owner: their recovery fields}), kept for them as it was.
     nlohmann::json foreign_ = nlohmann::json::object();
     bool exit_requested_ = false;  // Frametop said it's going ("Disconnect Monitor") this session
+    std::map<std::string, int> held_by_;  // the holds by their client ("": not said)
+    std::set<std::string> going_;  // the clients that said they're going this session (let_go)
     // A session's end under way (put_back()): the step it got to, and what step 1 found.
     enum class step_e {
       release,  ///< 1: release the virtual monitors, dispatch the host's cleanup
