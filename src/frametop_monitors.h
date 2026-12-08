@@ -30,7 +30,7 @@
  *   3. confirm their connectors are retired (host_t::retired);
  *   4. write the recorded layout, never one read back from the desktop, and read it back: each
  *      monitor on or off as recorded, on in its mode, scale and rotation, at its place relative to
- *      the others, in its priority order (else it's step 4 again later);
+ *      the others, in its priority order, the recorded primary the primary (else it's step 4 again later);
  *   5. clear the record and the flag (each entry put back; one whose monitor or mode isn't
  *      there waits for a connect or a restart).
  * A step that doesn't complete keeps the record and the flag and tries again a grace later
@@ -62,6 +62,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -171,9 +172,12 @@ namespace frametop_monitors {
       /// asks it under its lock at each VR write (it takes only the display reservations' lock).
       std::function<std::optional<std::string>(const std::string &uuid)> client_output;
       /// The desktop's one write boundary (frametop_write_boundary.h): runs `write` inside it, false
-      /// when it was still busy after a while (nothing ran). Every write of the VR layout goes through
-      /// it before the manager's lock is taken (the service's for a VR layout POST; the manager's own
-      /// for a plan and its recheck), so none interleaves with a Remote Monitor's composition.
+      /// when it was still busy after a while (nothing ran). The writes of the VR layout that don't come
+      /// from a launch go through it before the manager's lock is taken (the service's for a VR layout
+      /// POST; the manager's own for a plan and its recheck), so none interleaves with a Remote Monitor's
+      /// composition. hold()'s write (a connect's waiting layout, the plan applied) doesn't: its boundary
+      /// is the stream lifecycle gate, which the launch that takes the hold holds, as does every Remote
+      /// Monitor activation and its composition.
       std::function<bool(const std::function<void()> &write)> display_write;
     };
 
@@ -208,13 +212,15 @@ namespace frametop_monitors {
     std::string launch_refusal() const;
 
     /// A Frametop stream (a display, or on KDE a virtual monitor) of paired client `client` ("": not
-    /// said): the plan applies while any hold lives, and for the grace after. The first one of a
+    /// said): the plan applies while any hold lives, and for the grace after. Called by a launch under
+    /// the stream lifecycle gate: that gate is the write boundary of what it writes (host_t::display_write). The first one of a
     /// session is Frametop's connect (see above). It never removes a virtual monitor: one may be the
     /// monitor its launch resumes. nullptr, with *refused, when the connect is refused: nothing
     /// changed; try again later.
     std::shared_ptr<void> hold(std::string *refused = nullptr, const std::string &client = {});
 
-    /// `client`'s "Disconnect Monitor" (its panel let go). True: Frametop is going (no stream of a
+    /// `client`'s "Disconnect Monitor" (its panel let go: a virtual monitor's, or a real monitor's display
+    /// panel whose stream Frametop stopped on purpose, which sends it too). True: Frametop is going (no stream of a
     /// client that isn't going itself is left, or no client said), so with no hold left the session ends
     /// now, else when its last stream does, unless that one is lost; its end releases the virtual
     /// monitors (and true too while there's no live session). False: another client's stream goes on,
@@ -237,7 +243,11 @@ namespace frametop_monitors {
     /// `last_activity`: when its client was last heard from (on the steady clock). A grace counts
     /// from there, so the time it took to tell the client was gone (a ping timeout) and to tear the
     /// stream down counts toward it; none: from the stream's end.
-    /// `hold`: the stream's own hold (its client: one that said it's going doesn't move the grace's start).
+    /// `hold`: the stream's own hold (its client: the end of one that said it's going is left out, but
+    /// for a lost one, so the others' ends decide; its last packet never moves the grace's start).
+    /// Never waits for the manager's lock (a teardown calls it, and lets go of its hold, under the stream
+    /// lifecycle gate, while a VR layout POST may hold the lock through its readback): both are queued
+    /// in order and taken in under the lock now if it's free, else as soon as it is.
     void stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity = std::nullopt,
                      const std::shared_ptr<void> &hold = nullptr);
 
@@ -315,7 +325,21 @@ namespace frametop_monitors {
 
   private:
     void log(const std::string &line) const;
+    /// A hold let go (its deleter): queued as stream_ends is, never waiting for the lock.
     void release(const std::string &client);
+    void release_locked(const std::string &client);
+    void stream_ends_locked(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity, const std::string &client);
+    /// A stream's end or a hold let go, waiting for the lock (stream_ends, release).
+    struct stream_event_t {
+      bool release = false;  ///< a hold let go; else a stream's end
+      std::string client;
+      end_e how = end_e::ambiguous;
+      std::optional<std::chrono::steady_clock::time_point> last_activity;
+    };
+    /// Queues `event`, then takes the queue in now if the lock is free, else from a scheduled run.
+    void post_event(stream_event_t event);
+    /// Takes in every queued event, in order. Each entry that reads the holds does this first.
+    void drain_locked();
     /// The client a hold of this manager's was taken for ("": not said, or not one of its holds).
     std::string client_of(const std::shared_ptr<void> &hold) const;
     /// Asks put_back() for `generation` after `after`.
@@ -388,7 +412,8 @@ namespace frametop_monitors {
                                                    std::chrono::steady_clock::time_point deadline);
     /// Whether the monitors `now` are as desk_ has them (but the entries in `waiting`): on or off, and
     /// each on in its mode, scale and rotation, at its place relative to the others (KWin may move the
-    /// whole desktop), its priority in the same order. *why names the first that isn't.
+    /// whole desktop), its priority in the same order, and the recorded primary (when it's there and
+    /// put back on) the desktop's primary. *why names the first that isn't.
     bool desk_holds_locked(const std::vector<std::string> &waiting, const inventory_t &now, std::string *why) const;
     /// Runs `write` inside the desktop's write boundary (host_t::display_write; as is without one).
     /// False: still busy after a while, nothing ran.
@@ -422,6 +447,9 @@ namespace frametop_monitors {
     host_t host_;
 
     mutable std::mutex mutex_;
+    // The ends and let-gos queued for the lock (post_event); taken only alone, or after mutex_.
+    mutable std::mutex events_mutex_;
+    std::deque<stream_event_t> events_;
     plan_t plan_;
     bool others_off_ = false;  // monitors the plan doesn't name go off too
     std::vector<monitor_t> before_;  // every monitor as it was when nothing was changed yet, for saved_'s places

@@ -89,6 +89,9 @@ namespace remote_session {
     bool resume {};
     bool terminate {};
     bool already_complete {};
+    /// Disconnect Monitor from a client streaming one of the host's own displays (a Frametop
+    /// display:ID panel): that stream ends on purpose, as the host's; there's no monitor to release.
+    bool ends_display {};
   };
 
   struct control_completion_t {

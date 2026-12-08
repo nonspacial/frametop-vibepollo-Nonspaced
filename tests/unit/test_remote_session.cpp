@@ -366,6 +366,19 @@ TEST(RemoteSession, StaleDisconnectControlsAreIdempotentButCannotTargetAnotherRo
   EXPECT_FALSE(remote_session::dispatch(caller("input"), {}, {.role = remote_session::role_e::input}, remote_session::control_e::disconnect_monitor).allowed);
 }
 
+TEST(RemoteSession, DisconnectMonitorFromADisplayStreamEndsItOnPurpose) {
+  // Frametop's display:ID panel stopped on purpose (the headset off) says so with "Disconnect Monitor":
+  // its display stream (still tearing down, or not) ends as the host's, with no monitor to release.
+  const auto display = remote_session::dispatch(caller("display"), {}, {.role = remote_session::role_e::display}, remote_session::control_e::disconnect_monitor);
+  EXPECT_TRUE(display.allowed);
+  EXPECT_TRUE(display.ends_display);
+  EXPECT_FALSE(display.already_complete);
+  const auto monitor = remote_session::dispatch(caller("monitor"), {}, {.role = remote_session::role_e::monitor}, remote_session::control_e::disconnect_monitor);
+  EXPECT_FALSE(monitor.ends_display) << "a Remote Monitor is released as before";
+  EXPECT_FALSE(remote_session::dispatch(caller("display"), {}, {}, remote_session::control_e::disconnect_monitor).ends_display) << "already ended: already complete";
+  EXPECT_FALSE(remote_session::dispatch(caller("display"), {}, {.role = remote_session::role_e::display}, remote_session::control_e::disconnect_input).allowed);
+}
+
 TEST(RemoteSession, SecondaryGameTransportJoinsActiveOrRetainedOutput) {
   EXPECT_TRUE(remote_session::joins_existing_game_output(remote_session::role_e::game, true));
   EXPECT_FALSE(remote_session::joins_existing_game_output(remote_session::role_e::game, false));

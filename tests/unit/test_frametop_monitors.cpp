@@ -1678,6 +1678,57 @@ TEST_F(FrametopDeskLayout, OnePanelsDisconnectLeavesTheOtherStreamsLossItsGrace)
   EXPECT_FALSE(desk_is_back());
 }
 
+TEST_F(FrametopDeskLayout, AGoingClientsCleanEndDoesntCutAnotherLaunchsGrace) {
+  // A leaves on purpose (its "Disconnect Monitor", then its clean end) while B's launch is still being made;
+  // B never streams (its hold goes without an end told). Frametop never said it's going: the grace runs.
+  auto manager = make();
+  auto a = manager.hold(nullptr, "frametop-pc-2");
+  auto b = manager.hold(nullptr, "frametop-pc-3");
+  vr_layout();
+  EXPECT_FALSE(manager.let_go("frametop-pc-2")) << "B's launch holds: only A goes";
+  manager.stream_ends(manager_t::end_e::clean, std::nullopt, a);
+  a.reset();
+  b.reset();  // B's launch never streamed
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, manager_t::default_grace) << "A's clean end is A's alone, not the session's";
+}
+
+TEST_F(FrametopDeskLayout, ARealMonitorsPanelStoppedOnPurposeRestoresAtOnceAndAKilledOneWaits) {
+  // A display:ID panel's stream that Frametop stopped on purpose (the headset off) says so: its client's
+  // "Disconnect Monitor", which may come during its teardown or after it. A stream killed without a word
+  // still waits the 15 s from its client's last packet.
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  for (const bool after : {false, true}) {
+    timers.pending.clear();
+    auto display = manager.hold(nullptr, "frametop-pc-1");
+    vr_layout();
+    const auto last = clock;
+    clock += std::chrono::seconds {2};
+    if (!after) EXPECT_TRUE(manager.let_go("frametop-pc-1")) << "its goodbye, during its teardown";
+    manager.stream_ends(manager_t::end_e::ambiguous, last, display);
+    display.reset();
+    if (after) EXPECT_TRUE(manager.let_go("frametop-pc-1")) << "its goodbye, after its teardown";
+    ASSERT_FALSE(timers.pending.empty());
+    EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0}) << (after ? "after" : "during") << ": at once";
+    timers.run_all();
+    EXPECT_TRUE(desk_is_back());
+  }
+  timers.pending.clear();
+  auto killed = manager.hold(nullptr, "frametop-pc-1");
+  vr_layout();
+  const auto last = clock;
+  clock += std::chrono::milliseconds {6500};  // ENet's timeout, then the teardown
+  manager.stream_ends(manager_t::end_e::ambiguous, last, killed);
+  killed.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::milliseconds {8500}) << "killed: 15 s from its last packet";
+  EXPECT_FALSE(desk_is_back());
+}
+
 TEST_F(FrametopDeskLayout, OnlyALiveSessionOwnsItsVirtualMonitors) {
   auto manager = make();
   EXPECT_FALSE(manager.session_owns_virtual_monitors()) << "stock handling: the session isn't there";
@@ -2042,6 +2093,44 @@ TEST_F(FrametopVrLayout, WrittenAsGivenWithTheSwitchOn) {
   }
   ASSERT_EQ(manager.set_vr_layout(layout()), "");
   EXPECT_EQ(platform.applied.size(), 1u) << "the same again: nothing to move";
+}
+
+TEST_F(FrametopVrLayout, AStreamEndingDuringASlowWriteReturnsAtOnce) {
+  // A layout POST holds the manager through its write's readback (KScreen slow after an output goes off:
+  // seconds). A stream's teardown, under the stream lifecycle gate, tells its end and lets go of its hold
+  // meanwhile: neither waits for the write, or every launch would wait behind it.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold(nullptr, "frametop-pc-1");
+  auto other = manager.hold(nullptr, "frametop-pc-2");
+  std::promise<void> reading, go;
+  auto gate = go.get_future().share();
+  bool first = true;
+  platform.each_read = [&] {
+    if (!std::exchange(first, false)) return;
+    reading.set_value();
+    gate.wait();  // the readback, in KScreen's hands
+  };
+  std::thread post([&] {
+    (void) manager.set_vr_layout(layout());
+  });
+  reading.get_future().wait();
+  auto teardown = std::async(std::launch::async, [&] {
+    manager.stream_ends(manager_t::end_e::lost, std::nullopt, lease);
+    lease.reset();
+  });
+  const bool prompt = teardown.wait_for(std::chrono::seconds {2}) == std::future_status::ready;
+  go.set_value();
+  post.join();
+  teardown.wait();
+  EXPECT_TRUE(prompt) << "the teardown waited for the write";
+  EXPECT_EQ(manager.holders(), 1) << "its hold let go, taken in once the write was done";
+  platform.each_read = nullptr;
+  timers.run_all();  // (anything queued meanwhile, in order)
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, other);
+  other.reset();
+  ASSERT_FALSE(timers.pending.empty());
+  EXPECT_EQ(timers.pending.back().first, manager_t::default_grace) << "the last end decides, as before";
 }
 
 TEST_F(FrametopVrLayout, TheSwitchIsTheBodysNotThePlans) {
@@ -3655,6 +3744,30 @@ TEST_F(FrametopDeskLayout, ADeskWriteOutOfPriorityOrderIsNotConfirmed) {
   platform.each_read = nullptr;
   platform.get("A").place["priority"] = 1;
   platform.get("B").place["priority"] = 2;
+  timers.run_all();
+  EXPECT_FALSE(flag_on_disk());
+
+  // The recorded order kept (A before B), but an output the record doesn't have (plugged in during the
+  // session) holds priority 1: A, the recorded primary, isn't the primary.
+  auto again = manager.hold();
+  vr_layout();
+  auto c = monitor("C", true);
+  c.place = {{"x", 5120}, {"y", 0}};
+  platform.now.monitors.push_back(c);
+  platform.side_effect = [this] {
+    platform.each_read = [this] {
+      platform.get("C").place["priority"] = 1, platform.get("C").primary = true;
+      platform.get("A").place["priority"] = 2, platform.get("A").primary = false;
+      platform.get("B").place["priority"] = 3;
+    };
+  };
+  again.reset();
+  timers.run_all();
+  EXPECT_TRUE(flag_on_disk()) << "A isn't the primary";
+  platform.each_read = nullptr;
+  platform.get("A").place["priority"] = 1, platform.get("A").primary = true;
+  platform.get("B").place["priority"] = 2;
+  platform.get("C").place["priority"] = 3, platform.get("C").primary = false;
   timers.run_all();
   EXPECT_FALSE(flag_on_disk());
 }
