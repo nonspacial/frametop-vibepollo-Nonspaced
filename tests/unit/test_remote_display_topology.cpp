@@ -244,6 +244,7 @@ namespace {
     std::vector<remote_display_topology::node_t> composed;
     int scale_queries = 0;
     bool kscreen_readable = true;
+    remote_display_topology::mode_t mode {3840, 2160, 90};  // each virtual monitor's
 
     void start(const nlohmann::json &placements = nlohmann::json::object()) {
       remote_display_topology::node_t physical {
@@ -275,8 +276,8 @@ namespace {
           return std::optional<std::string> {uuid};
         },
       });
-      ASSERT_TRUE(coordinator.activate_or_resume("one", "One", {3840, 2160, 90}, 1).ready);
-      ASSERT_TRUE(coordinator.activate_or_resume("two", "Two", {3840, 2160, 90}, 1).ready);
+      ASSERT_TRUE(coordinator.activate_or_resume("one", "One", mode, 1).ready);
+      ASSERT_TRUE(coordinator.activate_or_resume("two", "Two", mode, 1).ready);
     }
   };
 
@@ -305,6 +306,21 @@ TEST(RemoteDisplayTopology, ScaledVirtualMonitorTakesItsLogicalFootprint) {
   EXPECT_DOUBLE_EQ(*one->scale, 1.7);
   EXPECT_EQ(one->configured_mode.width, 3840);
   EXPECT_EQ(one->configured_mode.height, 2160);
+}
+
+TEST(RemoteDisplayTopology, AScaledVirtualMonitorsFootprintRoundsUpAsKWinsDoes) {
+  // 1920 / 1.7 = 1129.4: KWin's output takes 1130, as every other logical size here is rounded
+  // (frametop_vr_topology.h's logical_width), so the next one starts where it ends, with no overlap.
+  scaled_desktop_t desktop;
+  desktop.mode = {1920, 1080, 90};
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  EXPECT_EQ(one->layout_width, 1130);
+  EXPECT_EQ(one->layout_height, 636);
+  EXPECT_EQ(two->x, one->x + 1130);
 }
 
 TEST(RemoteDisplayTopology, AppendedScaledVirtualMonitorsTouch) {

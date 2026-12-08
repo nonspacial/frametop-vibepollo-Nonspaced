@@ -11,8 +11,9 @@
  * real monitor it places, else (switch off) one of the desk record's, each at its live place less
  * its place in the frame. With none of those on (switch on and only virtual panels: Frametop names
  * no real monitor and sends no anchor), the frame hangs off the primary monitor's live place (else
- * any real one on): the layout's top left at its top right. Live places go into the frame by the
- * same offset, so live and layout places never mix, however KDE moved the whole desktop.
+ * any real one on): the layout's top left at its top right. A desktop with no real monitor at all
+ * (only virtual outputs) hangs it off a virtual monitor it places that's on. Live places go into the
+ * frame by the same offset, so live and layout places never mix, however KDE moved the whole desktop.
  *
  * The rules.
  * - Switch on: the outputs it names go where it says (real ones it lists in `off` go off); every
@@ -67,7 +68,8 @@ namespace frametop_monitors {
     std::map<std::string, vr_output_t> outputs;
     /// From the frame to KDE's live coordinates (add it).
     vr_point_t offset;
-    /// The real output whose live place ties the frame.
+    /// The output whose live place ties the frame: a real one, or on a desktop with none a virtual one
+    /// ("": none on yet).
     std::string anchor;
     /// A virtual output's client name, by output id.
     std::map<std::string, std::string> clients;
@@ -124,7 +126,8 @@ namespace frametop_monitors {
     }
   }  // namespace vr_topology_detail
 
-  /// The frame's tie to the live desktop: (offset, anchor output), or nullopt: no real output on.
+  /// The frame's tie to the live desktop: (offset, anchor output), or nullopt: no real output on (on a
+  /// desktop that has real monitors).
   inline std::optional<std::pair<vr_point_t, std::string>> vr_frame(const vr_topology_in_t &in) {
     using namespace vr_topology_detail;
     std::vector<std::pair<std::string, vr_point_t>> anchors;
@@ -163,6 +166,23 @@ namespace frametop_monitors {
         const auto *was = find_in(*in.desk, id);
         if (const auto desk = was && was->on ? live_place(*was) : std::nullopt) return std::pair {vr_point_t {desk->x - p.x, desk->y - p.y}, id};
       }
+    }
+    // A desktop with no real monitor at all (only virtual outputs, read fine: a desk recorded with none):
+    // a virtual monitor it places that's on ties the frame, else any virtual output on at its live place;
+    // none on yet (the first being made), the frame as it is (the composition places it).
+    if (in.live.monitors.empty()) {
+      if (in.output_of) {
+        for (const auto &[client, p] : in.layout.virtual_monitors) {
+          const auto output = in.output_of(client);
+          if (const auto live = output ? on_at(find_in(in.live.virtual_outputs, *output)) : std::nullopt) {
+            return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, *output};
+          }
+        }
+      }
+      for (const auto &m : in.live.virtual_outputs) {
+        if (on_at(&m)) return std::pair {vr_point_t {}, m.id};
+      }
+      return std::pair {vr_point_t {}, std::string {}};
     }
     // No real monitor it places is on: the layout's top left at the primary's top right.
     const auto primary = std::find_if(in.live.monitors.begin(), in.live.monitors.end(), [](const monitor_t &m) {
