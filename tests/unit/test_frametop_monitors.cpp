@@ -2682,6 +2682,72 @@ TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
   EXPECT_EQ(a->place.value("priority", 0), 1) << "made the primary in the write that brings it back";
 }
 
+TEST_F(FrametopVrLayout, ThePcTestsStepsHideAndShowThenTheSwitchOff) {
+  // The PC test of Frametop #23 (KDE 6.8, 2026-12-08) in order, A as HDMI-A-1 (the desk's primary) and B
+  // as DP-2, the plan and the layouts as Frametop sends them (hiding: the layout, then the plan; showing:
+  // the plan, then the layout). Step 5's switch-off write brought HDMI back but left DP-2 off: every real
+  // output the hidden panels turned off comes back on at its desk place in that one write.
+  platform.kde_priorities = true;
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  platform.get("Virtual-1").place["priority"] = 3;
+  auto manager = make();
+  const auto plan = [](bool a, bool b) {
+    return json {{"monitors", {{"A", {{"on", a}}}, {"B", {{"on", b}}}}}, {"others_off", true}};
+  };
+  const auto body = [](std::vector<std::string> shown, std::vector<std::string> hidden, std::string primary) {
+    vr_layout_t l;
+    l.real_monitors = true;
+    for (const auto &id : shown) l.monitors[id] = id == "A" ? vr_point_t {2560, 1271} : vr_point_t {0, 1595};
+    l.off = l.hidden = hidden;
+    l.virtual_monitors["frametop-pc-2"] = {2886, 0};
+    l.clients["frametop-pc-2"] = "u2";
+    l.primary_named = primary;
+    return l;
+  };
+  ASSERT_EQ(manager.set_plan(plan(true, true)), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(body({"A", "B"}, {}, "A")), "");
+  // 1, 2, 3: hide B; show B and hide A; hide both
+  ASSERT_EQ(manager.set_vr_layout(body({"A"}, {"B"}, "A")), "");
+  ASSERT_EQ(manager.set_plan(plan(true, false)), "");
+  ASSERT_FALSE(platform.get("B").on);
+  ASSERT_EQ(manager.set_plan(plan(true, true)), "");
+  ASSERT_EQ(manager.set_vr_layout(body({"B"}, {"A"}, "B")), "");
+  ASSERT_EQ(manager.set_plan(plan(false, true)), "");
+  ASSERT_FALSE(platform.get("A").on);
+  ASSERT_TRUE(platform.get("B").primary);
+  ASSERT_EQ(manager.set_vr_layout(body({}, {"A", "B"}, "frametop-pc-2")), "");
+  ASSERT_EQ(manager.set_plan(plan(false, false)), "");
+  ASSERT_FALSE(platform.get("A").on);
+  ASSERT_FALSE(platform.get("B").on);
+  // 4: show both
+  ASSERT_EQ(manager.set_plan(plan(true, true)), "");
+  ASSERT_EQ(manager.set_vr_layout(body({"A", "B"}, {}, "A")), "");
+  ASSERT_TRUE(platform.get("A").on);
+  ASSERT_TRUE(platform.get("B").on);
+  ASSERT_TRUE(platform.get("A").primary);
+  // 5a: hide both again
+  ASSERT_EQ(manager.set_vr_layout(body({}, {"A", "B"}, "frametop-pc-2")), "");
+  ASSERT_EQ(manager.set_plan(plan(false, false)), "");
+  ASSERT_FALSE(platform.get("A").on);
+  ASSERT_FALSE(platform.get("B").on);
+  // 5b: the switch off: the plan let go, then the switch-off layout (Frametop's, with the real monitors'
+  // desk places it doesn't move, anchored on the desk's primary at its desk place)
+  ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");
+  vr_layout_t off;
+  off.monitors["A"] = {0, 0};
+  off.monitors["B"] = {2560, 0};
+  off.virtual_monitors["frametop-pc-2"] = {5120, 0};
+  off.clients["frametop-pc-2"] = "u2";
+  off.anchor.emplace("A", vr_point_t {0, 0});
+  EXPECT_EQ(manager.set_vr_layout(off), "");
+  EXPECT_TRUE(platform.get("A").on);
+  EXPECT_TRUE(platform.get("B").on) << "every real output the hidden panels turned off, back on";
+  EXPECT_EQ(rel("B"), (json {{"x", 2560}, {"y", 0}})) << "at its desk place";
+  EXPECT_TRUE(platform.get("A").primary);
+}
+
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
   // The write turns A, the primary, off (KDE hands the primary to B) and doesn't check out: the
   // rollback turns A on and makes it the primary again, and checks it is.
@@ -3359,3 +3425,4 @@ TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {
   ASSERT_TRUE(platform.get("DP-2").on);
   EXPECT_TRUE(same_place(platform.window("konsole"), win("konsole", "DP-2", 200, 100, 1000, 700)));
 }
+

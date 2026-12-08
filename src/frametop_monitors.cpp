@@ -683,11 +683,15 @@ namespace frametop_monitors {
         std::erase_if(saved_, [&](const monitor_t &x) {
           return x.id == t.id;
         });
-        saved_.push_back(*m);
+        // One a VR write moved or turned off (its panel hidden): as the desk record has it, the user's,
+        // not as the VR layout left it, so letting the plan go never puts it back off (Frametop #23: the
+        // switch-off write brought DP-2 back, and the plan's going-back turned it off again).
+        const auto *desk = desk_ && vr_moved_.contains(t.id) ? find(*desk_, t.id) : nullptr;
+        saved_.push_back(desk ? *desk : *m);
         // Where it was before any change: turning another monitor off may have moved it since
         // (Hyprland's auto places), and back there it would overlap that one.
         if (const auto *was = find(before_, t.id);
-            was && was->on && was->sideways == m->sideways && still_as_set(*m, as_it_is(*was))) {
+            !desk && was && was->on && was->sideways == m->sideways && still_as_set(*m, as_it_is(*was))) {
           saved_.back().place = was->place;
         }
       }
