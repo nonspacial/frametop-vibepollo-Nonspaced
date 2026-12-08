@@ -49,7 +49,7 @@ namespace frametop_monitors::service {
   void set_host(manager_t::host_t host);
 
   /// A stream holding the plan ends (its teardown, before its hold goes): manager_t::stream_ends.
-  void stream_ends(manager_t::end_e how);
+  void stream_ends(manager_t::end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity = std::nullopt);
 
   /// A client's "Disconnect Monitor" was done: Frametop's (is_frametop_client) puts the desk
   /// layout back now if none of its streams is left (manager_t::let_go).
@@ -62,7 +62,8 @@ namespace frametop_monitors::service {
   /// {"status": false, "error"} where monitors can't be changed.
   nlohmann::json state();
 
-  /// POST /api/frametop/monitors: "" when the plan was taken, else why not.
+  /// POST /api/frametop/monitors: "" when the plan was taken, else why not (busy_prefix first when
+  /// the desktop's write boundary stayed busy: nothing changed).
   std::string set_plan(const nlohmann::json &body);
 
   /// POST /api/frametop/layout: Frametop's VR layout (frametop_vr_layout.h), its virtual monitors'
@@ -70,9 +71,9 @@ namespace frametop_monitors::service {
   /// connect) or "stale" (older than one taken); else why not (and it's not kept).
   std::string set_vr_layout(const nlohmann::json &body, std::string *taken = nullptr);
 
-  /// How set_vr_layout's answer starts when the desktop was busy the whole time (nothing changed,
-  /// nothing kept): the route answers 503, and Frametop asks again.
-  inline constexpr std::string_view busy_prefix = "busy: ";
+  /// How set_plan's and set_vr_layout's answers start when the desktop was busy the whole time
+  /// (nothing changed, nothing kept): the route answers 503, and Frametop asks again.
+  inline constexpr std::string_view busy_prefix = manager_t::busy;
 
   /// The Remote Monitor composition with Frametop's VR layout in force (with_vr_layout); as
   /// composed while it isn't, or where there's no manager.

@@ -173,10 +173,11 @@ namespace platf::frametop_monitors_kscreen {
   }
 
   platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
-                         std::unique_ptr<windows_link_t> windows):
+                         std::unique_ptr<windows_link_t> windows, std::string owner):
       link_ {std::move(link)},
       windows_ {std::move(windows)},
-      is_virtual_ {std::move(is_virtual)} {}
+      is_virtual_ {std::move(is_virtual)},
+      owner_ {std::move(owner)} {}
 
   std::optional<std::vector<frametop_monitors::window_t>> platform_t::windows() {
     if (!windows_) return std::nullopt;
@@ -222,6 +223,10 @@ namespace platf::frametop_monitors_kscreen {
 
   bool platform_t::keeps_desk_layout() const {
     return true;
+  }
+
+  std::string platform_t::session_owner() const {
+    return owner_;
   }
 
   std::optional<inventory_t> platform_t::inventory() {

@@ -52,14 +52,17 @@ namespace platf::frametop_monitors_kscreen {
 
   class platform_t final: public frametop_monitors::platform_t {
   public:
+    /// `owner`: whose desktop session this is (private display's snapshot owner, "UID:ROLE").
     platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
-               std::unique_ptr<windows_link_t> windows = nullptr);
+               std::unique_ptr<windows_link_t> windows = nullptr, std::string owner = {});
     std::string backend() const override;
     std::optional<inventory_t> inventory() override;
     std::optional<inventory_t> inventory_until(std::chrono::steady_clock::time_point deadline) override;
     std::string apply(const std::vector<target_t> &targets, const inventory_t &now) override;
     /// KScreen's place is the whole of it (position, scale, rotation, priority).
     bool keeps_desk_layout() const override;
+    /// The session's UID and role, as given: a desk layout record is that session's.
+    std::string session_owner() const override;
     /// KWin's windows, through the window runner (none without one).
     std::optional<std::vector<frametop_monitors::window_t>> windows() override;
     /// At most frametop_kwin_windows::max_moves to a run: the script's answers, a move it can't be
@@ -70,5 +73,6 @@ namespace platf::frametop_monitors_kscreen {
     std::unique_ptr<link_t> link_;
     std::unique_ptr<windows_link_t> windows_;
     std::function<bool(const std::string &)> is_virtual_;
+    std::string owner_;
   };
 }  // namespace platf::frametop_monitors_kscreen

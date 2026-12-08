@@ -138,8 +138,8 @@ namespace frametop_monitors {
     }
     // Every real monitor off (Frametop #23): a virtual monitor it places that's on ties the frame, while
     // their panels are hidden, and on the way back, when the layout places a real monitor that's still
-    // off (its panel shown again: the plan turns it on next, and the next write places it by it: Sol,
-    // round 2; one the plan has just turned on with no place yet the same).
+    // off (its panel shown again: the plan turns it on next, and the next write places it by it; one the
+    // plan has just turned on with no place yet the same).
     const bool coming_back = std::any_of(in.layout.monitors.begin(), in.layout.monitors.end(), [&](const auto &named) {
       const auto *m = find_in(in.live.monitors, named.first);
       return m && !on_at(m);   // (off, or just turned on with no place yet)
@@ -153,7 +153,7 @@ namespace frametop_monitors {
       }
     }
     // The switch off with every real monitor off (their panels hidden while a virtual one streamed: Frametop
-    // #23, Sol S9): the frame is the desk record's, an anchor of it at its desk place, and the write turns
+    // #23): the frame is the desk record's, an anchor of it at its desk place, and the write turns
     // the real monitors the VR layout turned off back on there (the off-transition, below).
     if (!in.layout.real_monitors && in.desk) {
       for (const auto &[id, p] : anchors) {
@@ -218,7 +218,7 @@ namespace frametop_monitors {
           if (const auto p = was->on ? live_place(*was) : std::nullopt) {
             out.outputs[m.id] = {true, *p};
             // the desk's primary brought back on: the primary again in this write, and checked (KDE handed
-            // it on while it was off, to a virtual output: Frametop #23, Sol S16)
+            // it on while it was off, to a virtual output: Frametop #23)
             if (was->primary && !m.on) out.primary = m.id;
           } else if (m.on) {
             out.outputs[m.id] = {false, {}};

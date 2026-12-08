@@ -125,7 +125,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   assert.deepStrictEqual(result.moved, [id1]);
   assert.deepStrictEqual(rel(w1), {output: 'DP-2', x: 300, y: 150, width: 1000, height: 700});
 }
-// Sol S2: sending a maximised window to its output carries its transients along. One whose dialog
+// Sending a maximised window to its output carries its transients along. One whose dialog
 // isn't going back with it (moved by its user) isn't sent; one whose dialog is goes, and the
 // dialog lands at its own place.
 {
@@ -155,7 +155,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   assert.deepStrictEqual(rel(d2), {output: 'DP-2', x: 40, y: 50, width: 300, height: 200});
 }
 
-// Sol S2 (round 2): an Xwayland group dialog is carried along though its transientFor is null.
+// An Xwayland group dialog is carried along though its transientFor is null.
 {
   const parent = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3, pid: 7});
   const group = window(id2, hdmi, 900, 400, 300, 200, {normalWindow: false, dialog: true, transient: true, pid: 7});
@@ -167,7 +167,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   assert.deepStrictEqual(rel(group), {output: 'HDMI-A-1', x: 900, y: 400, width: 300, height: 200}, 'the group dialog stays put');
 }
 
-// Sol S2 (round 3): an X11 group can span processes, and scripts can't read it: a group dialog of
+// An X11 group can span processes, and scripts can't read it: a group dialog of
 // another process could be carried along too, so the parent isn't sent.
 {
   const parent = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3, pid: 7});
@@ -190,7 +190,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   assert.strictEqual(w1._output, hdmi);
 }
 
-// Sol S1 (round 4): a maximised window made full-screen with the same frame (no panel space on its
+// A maximised window made full-screen with the same frame (no panel space on its
 // output) is its user's: each part of its state is checked against the read.
 {
   const w1 = window(id1, hdmi, 0, 0, 3072, 1728, {maximizeMode: 3, fullScreen: true});
@@ -202,7 +202,7 @@ const id1 = '{0b6e8a52-3c1f-4a9e-9d1e-5f2a7c3b9e01}', id2 = '{f00dcafe-0000-4000
   assert.strictEqual(w1._output, hdmi);
 }
 
-// Sol S3: a full-screen window isn't moveable within its screen, but moves across screens.
+// A full-screen window isn't moveable within its screen, but moves across screens.
 {
   const full = window(id1, hdmi, 0, 0, 3072, 1728, {fullScreen: true, moveable: false});
   const result = run({moves: [

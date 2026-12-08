@@ -16,16 +16,21 @@
  * store not taking it, an entry still waiting that can't go back) is refused, with nothing
  * changed; so is any connect while the previous run's layout or the last session's end isn't
  * settled. A monitor with an entry still waiting (one that wasn't there at the end) is never
- * recorded over: a connect puts it back first.
+ * recorded over: a connect puts it back first. The record (and what the plan changed) is the desktop
+ * session's whose it is (platform_t::session_owner, the session's UID and role): another session's
+ * run keeps it as it is for its owner and never puts it back on its own desktop.
  *
  * The session ends when its last stream does: at once when it was ended on purpose, a grace
- * later when it was lost; a stream back within the grace carries the session on. The end has
+ * later when it was lost (counted from when its client was last heard from, so telling it was lost
+ * and the teardown come out of it); a stream back within the grace carries the session on. The end has
  * one owner, put_back(), and every other path only asks it (let_go(), a stream's end). In order:
  *   1. release the Remote Monitors Frametop's clients keep, and have the host dispatch its
  *      display cleanup (host_t::release_virtual_monitors);
  *   2. wait for that cleanup to run (host_t::cleanup_done, that dispatch only);
  *   3. confirm their connectors are retired (host_t::retired);
- *   4. write the recorded layout, never one read back from the desktop;
+ *   4. write the recorded layout, never one read back from the desktop, and read it back: each
+ *      monitor on or off as recorded, on in its mode, scale and rotation, at its place relative to
+ *      the others, in its priority order (else it's step 4 again later);
  *   5. clear the record and the flag (each entry put back; one whose monitor or mode isn't
  *      there waits for a connect or a restart).
  * A step that doesn't complete keeps the record and the flag and tries again a grace later
@@ -105,6 +110,12 @@ namespace frametop_monitors {
     virtual windows_moved_t move_windows(const std::vector<window_move_t> &) {
       return {{}, {}, "this desktop's windows aren't moved here"};
     }
+    /// Whose desktop this is: the session's UID and role, as the private display's snapshot owner
+    /// has them ("" where it isn't told). What a run saved to put back on a desktop is that owner's:
+    /// another owner's desktop never gets it, and it's kept for its own.
+    virtual std::string session_owner() const {
+      return {};
+    }
   };
 
   /// Where the plan and the saved state are kept between runs.
@@ -158,9 +169,10 @@ namespace frametop_monitors {
       /// The connector a paired client's Remote Monitor keeps now (by its uuid), or none. The manager
       /// asks it under its lock at each VR write (it takes only the display reservations' lock).
       std::function<std::optional<std::string>(const std::string &uuid)> client_output;
-      /// Not the manager's: the service runs a VR layout write inside the desktop's one write
-      /// boundary (frametop_write_boundary.h), before it takes the manager's lock; false when it
-      /// was still busy after a while (nothing ran).
+      /// The desktop's one write boundary (frametop_write_boundary.h): runs `write` inside it, false
+      /// when it was still busy after a while (nothing ran). Every write of the VR layout goes through
+      /// it before the manager's lock is taken (the service's for a VR layout POST; the manager's own
+      /// for a plan and its recheck), so none interleaves with a Remote Monitor's composition.
       std::function<bool(const std::function<void()> &write)> display_write;
     };
 
@@ -168,6 +180,11 @@ namespace frametop_monitors {
     /// monitors back on. Frametop lets go of the plan itself when its user does (an empty plan),
     /// so this is for a stream that was lost: one that comes back later applies the plan again.
     static constexpr std::chrono::milliseconds default_grace {std::chrono::seconds {15}};
+    /// Every query and pause of a VR layout POST's writes and their rollback stays within this (each
+    /// readback settle_time at most, a rollback's to the end of it; each kscreen-doctor write has its
+    /// own timeout), so the POST releases the manager in time: its lease wait (10 s), this, and a last
+    /// write's own timeout come within Frametop's request timeout (ft_pclayout.POST_TIMEOUT_S).
+    static constexpr std::chrono::milliseconds vr_write_budget {std::chrono::seconds {16}};
     /// After a stream ends while others go on, the monitors are checked again this long after
     /// (Windows can bring its saved layout back when a virtual display goes).
     static constexpr std::chrono::milliseconds recheck_after {std::chrono::seconds {3}};
@@ -211,7 +228,10 @@ namespace frametop_monitors {
       ambiguous,  ///< its transport went (ENet's own timeout looks the same as a client's goodbye)
       lost,  ///< its transport was lost (no answer to pings)
     };
-    void stream_ends(end_e how);
+    /// `last_activity`: when its client was last heard from (on the steady clock). A grace counts
+    /// from there, so the time it took to tell the client was gone (a ping timeout) and to tear the
+    /// stream down counts toward it; none: from the stream's end.
+    void stream_ends(end_e how, std::optional<std::chrono::steady_clock::time_point> last_activity = std::nullopt);
 
     /// Whether a hold here records and restores the desk layout (KDE Plasma).
     bool keeps_desk_layout() const;
@@ -234,9 +254,14 @@ namespace frametop_monitors {
     display_use_e display_use(const std::string &id);
 
     /// Replaces the plan ({"monitors": {...}, "others_off": bool}: with others_off, every
-    /// monitor it doesn't name goes off too); it applies now if a stream holds it. "" when
-    /// taken, else why not (nothing changed).
+    /// monitor it doesn't name goes off too); it applies now if a stream holds it, inside the
+    /// desktop's write boundary (host_t::display_write). "" when taken, else why not (nothing
+    /// changed; busy_prefix first when the boundary stayed busy).
     std::string set_plan(const nlohmann::json &body);
+
+    /// How set_plan's answer starts when the desktop's write boundary stayed busy (nothing changed:
+    /// ask again).
+    static constexpr std::string_view busy = "busy: ";
 
     /// What set_vr_layout did with a layout it took.
     enum class vr_taken_e {
@@ -260,7 +285,8 @@ namespace frametop_monitors {
     /// it isn't in force (no session, or its end began) or nothing places it.
     std::optional<vr_layout_t> vr_layout_in_force() const;
 
-    /// For the tests: the clock pending_ttl is measured on.
+    /// For the tests: the clock pending_ttl, the grace's start and every readback's deadline are
+    /// measured on.
     void set_clock(std::function<std::chrono::steady_clock::time_point()> clock);
 
     /// How long a write's (or a rollback's) readback waits for KScreen to settle, asking again
@@ -337,14 +363,27 @@ namespace frametop_monitors {
     /// Writes vr_'s whole topology (vr_topology_locked) while the VR layout is in force, as one
     /// write, checked after against the whole topology; one that doesn't hold puts every output
     /// back as it was before it (restore_locked). False (last_error_) when it didn't take.
-    bool write_vr_locked();
+    bool write_vr_locked(std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     /// vr_'s whole topology on the desktop as it is (frametop_vr_topology.h), or nullopt with *why.
     std::optional<vr_topology_t> vr_topology_locked(const inventory_t &now, std::string *why = nullptr) const;
-    /// Every output back as `before` had it, checked after; false when it isn't (logged).
-    bool restore_locked(const inventory_t &before);
-    /// The monitors once `settled` holds for them, asked again every settle_step for settle_time;
-    /// else the last answer read (none: never read).
-    std::optional<inventory_t> read_settled_locked(const std::function<bool(const inventory_t &)> &settled);
+    /// Every output back as `before` had it, checked after, every query and pause by `deadline`;
+    /// false when it isn't (logged).
+    bool restore_locked(const inventory_t &before, std::chrono::steady_clock::time_point deadline);
+    /// The monitors once `settled` holds for them, asked again every settle_step until `deadline` on
+    /// the clock (each query given that deadline, each pause cut short by it; settle_time / settle_step
+    /// asks at most); else the last answer read (none: never read).
+    std::optional<inventory_t> read_settled_locked(const std::function<bool(const inventory_t &)> &settled,
+                                                   std::chrono::steady_clock::time_point deadline);
+    /// Whether the monitors `now` are as desk_ has them (but the entries in `waiting`): on or off, and
+    /// each on in its mode, scale and rotation, at its place relative to the others (KWin may move the
+    /// whole desktop), its priority in the same order. *why names the first that isn't.
+    bool desk_holds_locked(const std::vector<std::string> &waiting, const inventory_t &now, std::string *why) const;
+    /// Runs `write` inside the desktop's write boundary (host_t::display_write; as is without one).
+    /// False: still busy after a while, nothing ran.
+    bool in_display_write(const std::function<void()> &write);
+    /// The store's state, its recovery fields (what a run left to put back) sorted by their owner:
+    /// another owner's go to foreign_, kept for it; this owner's kept for it before come back.
+    void sort_owners_locked(nlohmann::json &state);
     /// state()'s "desk_restore": whether a session's end is pending, at which step, and why.
     nlohmann::json desk_restore_state() const;
     /// Before one of the session's writes (while the VR layout is in force): the windows on the
@@ -391,6 +430,11 @@ namespace frametop_monitors {
     bool desk_unknown_ = false;
     bool live_ = false;  // a Frametop session: its streams, then its grace
     std::optional<end_e> last_end_;  // how the last stream ended (none: not told)
+    // When the client was last heard from, of the streams that ended since the last hold (none: not told).
+    std::optional<std::chrono::steady_clock::time_point> last_activity_;
+    std::string owner_;  // whose desktop this is (platform_t::session_owner)
+    // What other owners' runs left to put back ({owner: their recovery fields}), kept for them as it was.
+    nlohmann::json foreign_ = nlohmann::json::object();
     bool exit_requested_ = false;  // Frametop said it's going ("Disconnect Monitor") this session
     // A session's end under way (put_back()): the step it got to, and what step 1 found.
     enum class step_e {
@@ -415,7 +459,10 @@ namespace frametop_monitors {
     std::chrono::steady_clock::time_point vr_received_ {};
     bool vr_written_ = false;
     std::set<std::string> vr_moved_;
+    // The last seq taken, and its sender's boot: counted again at each connect and session end, and
+    // from a new boot (frametop_vr_layout.h).
     std::optional<std::uint64_t> vr_seq_;
+    std::optional<std::string> vr_boot_;
     bool apply_failed_ = false;  // apply_locked()'s pass met a refusal
     // The windows KWin moved off the monitors a session's writes turned off, and where they go back
     // to; whether a write since windows_before_locked() leaves them to be read again.

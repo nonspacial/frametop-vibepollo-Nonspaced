@@ -54,6 +54,12 @@ namespace {
       return desk;
     }
 
+    std::string owner;  // whose desktop session this is (the session's UID and role)
+
+    std::string session_owner() const override {
+      return owner;
+    }
+
     std::function<void()> while_reading;  // runs inside the next read (the manager's lock held)
 
     std::function<void()> each_read;  // runs inside every read (KScreen's query taking its time)
@@ -363,7 +369,7 @@ TEST(FrametopMonitorsPlan, ValidateNeedsKnownMonitorsModesAndOneOn) {
 }
 
 TEST(FrametopMonitorsPlan, ALiveVirtualOutputKeepsTheDesktopOnlyWhereAllowed) {
-  // Frametop #23 (Sol S12): every real monitor's panel hidden while a virtual monitor streams. With the
+  // Frametop #23: every real monitor's panel hidden while a virtual monitor streams. With the
   // VR layout in force (allowed), its live virtual output keeps the desktop on; else it doesn't count.
   inventory_t now {{monitor("A", true, true), monitor("B", true)}, 1};
   now.virtual_outputs = {monitor("Virtual-1", true)};
@@ -988,6 +994,8 @@ namespace {
     bool retire_ok = true;
     std::map<std::string, std::string> client_outputs;  // a paired client's uuid -> the connector it keeps now
     std::vector<std::string> logs;  // the manager's log lines
+    // The desktop's write boundary (host_t::display_write): none, the manager's writes run as they are.
+    std::function<bool(const std::function<void()> &)> display_write;
 
     // The lines that say how a session's windows went back (one per return).
     std::vector<std::string> returns_logged() const {
@@ -1048,6 +1056,11 @@ namespace {
         const auto it = client_outputs.find(uuid);
         return it == client_outputs.end() ? std::nullopt : std::optional<std::string> {it->second};
       };
+      if (display_write) {
+        host.display_write = [this](const std::function<void()> &write) {
+          return display_write(write);
+        };
+      }
       host.retired = [this](const std::vector<std::string> &outputs) {
         return std::none_of(outputs.begin(), outputs.end(), [&](const std::string &o) {
           return std::find(connected.begin(), connected.end(), o) != connected.end();
@@ -2198,7 +2211,7 @@ TEST_F(FrametopMonitors, NoVrLayoutWhereThePlatformDoesntKeepADeskLayout) {
   EXPECT_TRUE(platform.applied.empty());
 }
 
-// --- Sol round 1 on #19 ---
+// --- A VR layout's write: refusals, the switch, the composition ---
 
 TEST_F(FrametopVrLayout, AnOffListTheDesktopRefusesIsRefusedWithItsPlaces) {
   auto manager = make();
@@ -2340,7 +2353,7 @@ TEST(FrametopWriteBoundary, StillBusyAfterTheWaitRunsNothing) {
   activation.join();
 }
 
-// --- Sol round 2 on #19: one coordinate frame ---
+// --- One coordinate frame ---
 
 TEST_F(FrametopVrLayout, ASecondCompositionAfterANegativeYWriteKeepsOneFrame) {
   platform.normalise = true;  // KWin keeps the desktop's top left at 0,0
@@ -2392,7 +2405,7 @@ TEST_F(FrametopVrLayout, AFailedReadbackPutsThePreviousTopologyBack) {
   EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 0}}));
 }
 
-// --- Sol round 3 on #19: one whole topology ---
+// --- One whole topology ---
 
 TEST(FrametopVrTopology, TheWholeDesktopInOneFrame) {
   // Switch on: the named go where it says, the unnamed active ones stay where they are live.
@@ -2486,7 +2499,7 @@ TEST_F(FrametopVrLayout, AMonitorMovedByHandInKdeIsKeptWithTheSwitchOff) {
   EXPECT_EQ(at("B"), (json {{"x", 2560}, {"y", 300}})) << "not undone: no VR write moved it";
 }
 
-// --- Sol round 4 on #19 ---
+// --- The baseline, the off list and the primary ---
 
 TEST_F(FrametopVrLayout, AReleaseAfterTheSwitchKeepsARealMonitorItsBaselineMissed) {
   // B off in VR while a second virtual monitor connects (its baseline is taken then); the switch
@@ -2555,7 +2568,7 @@ TEST_F(FrametopVrLayout, AVirtualMonitorTheLayoutDoesntNameKeepsItsLivePlace) {
 }
 
 TEST_F(FrametopVrLayout, TheNamedPrimaryIsMadeAndChecked) {
-  // Frametop #23 (Sol S3): its centre panel hidden, the panel standing in for it names its monitor as
+  // Frametop #23: its centre panel hidden, the panel standing in for it names its monitor as
   // the primary, a real one or a virtual one by its client, and the write makes it KDE's primary and
   // checks it; shown again, the centre panel's monitor is named, and is the primary again.
   platform.kde_priorities = true;
@@ -2581,7 +2594,7 @@ TEST_F(FrametopVrLayout, TheNamedPrimaryIsMadeAndChecked) {
 }
 
 TEST_F(FrametopVrLayout, EveryRealMonitorOffWhileAVirtualOneIsOn) {
-  // Frametop #23 (Sol S12): both real monitors' panels hidden while the virtual monitor streams. The
+  // Frametop #23: both real monitors' panels hidden while the virtual monitor streams. The
   // virtual output keeps the desktop on, so neither real one is kept on, the plan that says so is taken,
   // and the frame goes by the virtual one.
   auto manager = make();
@@ -2604,7 +2617,7 @@ TEST_F(FrametopVrLayout, EveryRealMonitorOffWhileAVirtualOneIsOn) {
 }
 
 TEST_F(FrametopVrLayout, HiddenThenShownAgainWhileAVirtualOneStreams) {
-  // Frametop #23 (Sol S12, round 2): both real monitors' panels hidden while the virtual monitor
+  // Frametop #23: both real monitors' panels hidden while the virtual monitor
   // streams, then shown again. The layout that shows them names them placed again, with nothing hidden
   // left: still taken, its frame going by the live virtual monitor while every real one is off, and the
   // plan, which wants them on again, turns them on and they're placed.
@@ -2632,11 +2645,11 @@ TEST_F(FrametopVrLayout, HiddenThenShownAgainWhileAVirtualOneStreams) {
 }
 
 TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
-  // Frametop #23 (Sol S9, round 3): both real monitors' panels hidden while the virtual monitor streams,
+  // Frametop #23: both real monitors' panels hidden while the virtual monitor streams,
   // then "Let Frametop control ... displays" turned off: the plan let go, and Frametop's switch-off layout
   // (only the virtual monitor, against the desk). No real monitor is on to tie its frame to, so it's tied
   // to the desk record, and the real monitors the VR layout turned off come back on at their desk places
-  // in that same write, the desk's primary made the primary again (Sol S16, round 4: else KDE leaves the
+  // in that same write, the desk's primary made the primary again (else KDE leaves the
   // taskbar on the virtual output it handed it to).
   platform.kde_priorities = true;
   platform.get("A").place["priority"] = 1;
@@ -3067,17 +3080,25 @@ TEST_F(FrametopWindowReturn, WindowsThatCantBeReadLeaveTheDeskLayoutAsItWas) {
   EXPECT_TRUE(platform.moved.empty());
 }
 
-TEST_F(FrametopWindowReturn, TheyGoBackWhileKScreenDoesntAnswerAfterTheDeskWrite) {
+TEST_F(FrametopWindowReturn, TheyGoBackOnceKScreenConfirmsTheDeskLayout) {
+  // KScreen's query times out from the desk write on: the write can't be confirmed, so the record,
+  // the flag and the windows stay for the retry; once KScreen answers, the desk layout is confirmed
+  // and the windows go home.
   auto manager = make();
   manager.set_pause([](auto) {});
   ASSERT_EQ(manager.set_plan(controlled()), "");
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
   platform.side_effect = [this] {
-    platform.slow_reads = 1000;  // KScreen's query timing out from the desk write on
+    platform.slow_reads = 1000;
   };
   end(lease);
-  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50))) << "KWin is asked all the same; its script checks the output";
+  EXPECT_TRUE(flag_on_disk()) << "not confirmed: kept";
+  EXPECT_EQ(platform.window("w1").output, "A") << "nothing goes home before the desk layout is confirmed";
+  platform.slow_reads = 0;
+  timers.run_all();
+  EXPECT_FALSE(flag_on_disk());
+  EXPECT_TRUE(at("w1", win("w1", "B", 100, 50)));
 }
 
 TEST_F(FrametopWindowReturn, AWindowKWinMovesWhenItsVirtualMonitorGoesStillGoesBack) {
@@ -3126,7 +3147,7 @@ TEST_F(FrametopWindowReturn, AShutdownPutsThemBackWithTheDeskLayout) {
 }
 
 TEST_F(FrametopWindowReturn, AWindowMovedByHandWhileTheEndWaitsForTheCleanupIsLeft) {
-  // Sol S1: the end's check ran before its release; the user moves the window while the host's
+  // The end's check ran before its release; the user moves the window while the host's
   // display cleanup runs, and the return mustn't take that place for KWin's.
   virtual_monitor("Virtual-1");
   while_waiting = [this] {
@@ -3142,7 +3163,7 @@ TEST_F(FrametopWindowReturn, AWindowMovedByHandWhileTheEndWaitsForTheCleanupIsLe
 }
 
 TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) {
-  // Sol S4: each KScreen query takes 5 s and answers nothing. The wait for the monitors to settle
+  // Each KScreen query takes 5 s and answers nothing. The wait for the monitors to settle
   // has a deadline on the clock, counting each query; the manager isn't held for it.
   auto manager = make();
   manager.set_clock([this] {
@@ -3152,7 +3173,7 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   auto lease = manager.hold();
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
   std::vector<std::chrono::milliseconds> pauses;
-  manager.set_pause([&](std::chrono::milliseconds wait) {  // (round 3: the pause moves the clock too)
+  manager.set_pause([&](std::chrono::milliseconds wait) {  // (the pause moves the clock too)
     pauses.push_back(wait);
     clock += wait;
   });
@@ -3160,10 +3181,15 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   bool held = false;
   std::future<int> other;  // (outlives the read: with the lock held, it ends once the lock goes)
   std::chrono::steady_clock::time_point written {};
-  platform.side_effect = [&] {  // the desk write: KScreen stops answering
-    platform.slow_reads = 1000;
-    written = clock;
+  bool confirmed = false;
+  platform.side_effect = [&] {  // the desk write: its readback confirms it, then KScreen stops answering
     platform.each_read = [&] {
+      if (!std::exchange(confirmed, true)) {
+        written = clock;
+        platform.untils.clear();  // (the readback's; the windows' wait's from here)
+        return;
+      }
+      platform.slow_reads = 1000;
       ++reads;
       // Each query takes 3.825 s, or stops at its own deadline: two leave 100 ms of the 8 s.
       const auto took = std::chrono::milliseconds {3825};
@@ -3179,7 +3205,7 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
   end(lease);
   platform.each_read = nullptr;
   EXPECT_LE(reads, 3) << "about settle_time on the clock, not settle_time / settle_step queries";
-  EXPECT_LE(clock - written, manager_t::settle_time) << "Sol S4: a query or pause started near the deadline stops at it";
+  EXPECT_LE(clock - written, manager_t::settle_time) << "a query or pause started near the deadline stops at it";
   ASSERT_FALSE(platform.untils.empty());
   EXPECT_EQ(platform.untils.front(), written + manager_t::settle_time) << "each query is given the deadline itself";
   for (const auto &wait : pauses) EXPECT_LE(wait, manager_t::settle_step);
@@ -3188,7 +3214,7 @@ TEST_F(FrametopWindowReturn, ASilentKScreenAfterTheDeskWriteHoldsNothingUpLong) 
 }
 
 TEST_F(FrametopWindowReturn, AWindowMovedByHandOffAVirtualMonitorThatThenGoesIsLeft) {
-  // Sol S1 (round 2): KWin put w1 on the virtual monitor; the user drags it off onto A while the
+  // KWin put w1 on the virtual monitor; the user drags it off onto A while the
   // host's cleanup runs, and then the cleanup takes the virtual monitor away.
   platform.evacuate_to = "Virtual-1";
   virtual_monitor("Virtual-1");
@@ -3223,7 +3249,7 @@ TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
   window_t max_placed {"w", "Virtual-1", 0, 0, 2259, 1271};
   window_t max_now {"w", "A", 0, 0, 2560, 1600};
   max_placed.maximize = max_now.maximize = 3;
-  // Sol S1 (round 3): a fitted window's reads can't tell KWin's fitting from its user's snap or
+  // A fitted window's reads can't tell KWin's fitting from its user's snap or
   // maximise, so it's left where it is.
   EXPECT_FALSE(evacuated(max_placed, max_now, on));
   EXPECT_FALSE(evacuated(max_placed, {"w", "A", 0, 0, 2560, 1600}, on)) << "no longer fitted: its user's";
@@ -3232,7 +3258,7 @@ TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
   EXPECT_FALSE(evacuated(placed, snapped, on)) << "the same geometry, fitted since: its user's";
   // A change of fitted state alone is a move.
   EXPECT_FALSE(same_place(placed, snapped));
-  // Sol S1 (round 4): and of any part of it, the frame unchanged.
+  // And of any part of it, the frame unchanged.
   auto maximised = placed, full = placed, vertical = placed, tiled = placed;
   maximised.maximize = 3;
   full.maximize = 3, full.full_screen = true;
@@ -3245,7 +3271,7 @@ TEST(FrametopWindowReturnRecord, KWinsEvacuationIsToldFromAMoveByHand) {
 }
 
 TEST_F(FrametopWindowReturn, AMaximisedWindowSnappedAfterItsVirtualMonitorGoesIsLeft) {
-  // Sol S1 (round 3): KWin had w1 maximised on the virtual monitor; the cleanup takes the monitor
+  // KWin had w1 maximised on the virtual monitor; the cleanup takes the monitor
   // away and KWin fits w1 on A, and its user snaps it to A's left half before the next read.
   platform.evacuate_to = "Virtual-1";
   platform.wins = {{"w1", "B", 0, 0, 2560, 1600, false, 3}};
@@ -3278,7 +3304,7 @@ TEST_F(FrametopWindowReturn, AWindowWhoseFittedStateChangedBetweenReadsIsLeft) {
 }
 
 TEST_F(FrametopWindowReturn, AMaximisedWindowMadeFullScreenWithTheSameFrameIsLeft) {
-  // Sol S1 (round 4): w1 is maximised on B, which has no panel space reserved, and KWin keeps it
+  // W1 is maximised on B, which has no panel space reserved, and KWin keeps it
   // maximised on A. Its user makes it full-screen there: the frame doesn't change, the state does.
   platform.wins = {{"w1", "B", 0, 0, 2560, 1600, false, 3}};
   auto manager = make();
@@ -3294,7 +3320,7 @@ TEST_F(FrametopWindowReturn, AMaximisedWindowMadeFullScreenWithTheSameFrameIsLef
 }
 
 TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {
-  // Sol S6: a connect while the last session's windows are still going back would turn B off again
+  // A connect while the last session's windows are still going back would turn B off again
   // with nothing recorded for w1, which is still on A; it's refused until they're back.
   auto manager = make();
   manager.set_pause([](auto) {});
@@ -3303,8 +3329,10 @@ TEST_F(FrametopWindowReturn, AReconnectWaitsWhileTheWindowsGoBack) {
   ASSERT_EQ(manager.set_vr_layout(layout(true)), "");
   bool tried = false, refused = false;
   std::string why, admission;
-  platform.side_effect = [&] {  // the desk write; the next read is the windows' wait
+  bool confirmed = false;
+  platform.side_effect = [&] {  // the desk write; its readback, then the windows' wait
     platform.each_read = [&] {
+      if (!std::exchange(confirmed, true)) return;  // (the readback, under the manager's lock)
       if (std::exchange(tried, true)) return;
       admission = manager.launch_refusal();
       auto again = manager.hold(&why);
@@ -3426,3 +3454,235 @@ TEST_F(FrametopPcTest, EAWindowOnDp2ComesBackAfterTheHeadsetComesOff) {
   EXPECT_TRUE(same_place(platform.window("konsole"), win("konsole", "DP-2", 200, 100, 1000, 700)));
 }
 
+
+// --- The desk layout's end confirmed, its owner, the grace's start, the seq, the write boundary ---
+
+TEST_F(FrametopDeskLayout, TheDeskRecordStaysUntilItsReadbackConfirmsIt) {
+  // The desktop says it took the desk write but leaves B as VR had it (KWin can accept a write without
+  // applying it): the record and the flag stay, and the end is tried again until B is back too.
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  auto lease = manager.hold();
+  vr_layout();
+  platform.ignored = {"B"};
+  lease.reset();
+  timers.run_all();
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(flag_on_disk()) << "not confirmed: the record stays";
+  EXPECT_EQ(manager.state()["desk_restore"]["step"], "write the desk layout");
+  platform.ignored.clear();
+  timers.run_all();  // the retry
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, ADeskWriteOutOfPriorityOrderIsNotConfirmed) {
+  // The places, modes and scales all as recorded, but the primary isn't the one it was: not the desk.
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  auto lease = manager.hold();
+  vr_layout();
+  platform.side_effect = [this] {  // the desk write: something else ranks B first after it
+    platform.each_read = [this] {
+      platform.get("A").place["priority"] = 2;
+      platform.get("B").place["priority"] = 1;
+    };
+  };
+  lease.reset();
+  timers.run_all();
+  EXPECT_TRUE(flag_on_disk()) << "the priority order isn't as recorded";
+  platform.each_read = nullptr;
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  timers.run_all();
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AnotherDesktopsSessionKeepsTheDeskRecordForItsOwner) {
+  platform.owner = "1000:desktop";
+  crashed_in_vr();  // user A's session died with the VR layout in force
+  ASSERT_TRUE(flag_on_disk());
+  platform.owner = "1001:desktop";  // user B logs in: a run of B's
+  {
+    auto manager = make();
+    manager.set_pause([](auto) {});
+    EXPECT_TRUE(manager.start()) << "nothing of B's to put back";
+    EXPECT_TRUE(platform.applied.empty()) << "A's desk layout isn't written on B's desktop";
+    EXPECT_FALSE(desk_is_back());
+    auto lease = manager.hold();  // B's own session, saved over the file
+    lease.reset();
+    timers.run_all();
+  }
+  ASSERT_TRUE(store.state);
+  EXPECT_EQ((*store.state)["owner"], "1001:desktop");
+  ASSERT_TRUE((*store.state).contains("others"));
+  EXPECT_EQ((*store.state)["others"]["1000:desktop"]["vr_layout"], true) << "A's record kept for A";
+  vr_layout();  // (where A's VR left the monitors, as B found them)
+  platform.applied.clear();
+  platform.owner = "1000:desktop";  // A again
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  EXPECT_TRUE(manager.start());
+  EXPECT_TRUE(desk_is_back()) << "A's record, put back for A";
+  EXPECT_FALSE((*store.state).contains("others"));
+}
+
+TEST_F(FrametopDeskLayout, ARecordFromBeforeOwnersIsTakenByTheFirstDesktop) {
+  crashed_in_vr();
+  store.state->erase("owner");  // a build that didn't record its owner
+  platform.owner = "1000:desktop";
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  EXPECT_TRUE(manager.start());
+  EXPECT_TRUE(desk_is_back());
+}
+
+TEST_F(FrametopDeskLayout, TheGraceCountsFromTheClientsLastActivity) {
+  // The Frame vanished 9 s before the teardown told the manager (a ping timeout, then the teardown):
+  // the desk layout comes back 15 s after the Frame was last heard from, so 6 s after the teardown.
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  auto lease = manager.hold();
+  vr_layout();
+  manager.stream_ends(manager_t::end_e::lost, clock - std::chrono::seconds {9});
+  lease.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::seconds {6});
+  timers.pending.clear();
+  // A resume before then cancels it, and the next one counts from its own stream's client.
+  auto again = manager.hold();
+  manager.stream_ends(manager_t::end_e::lost, clock - std::chrono::seconds {20});
+  again.reset();
+  ASSERT_EQ(timers.pending.size(), 1u);
+  EXPECT_EQ(timers.pending[0].first, std::chrono::milliseconds {0}) << "past the grace already";
+}
+
+TEST_F(FrametopDeskLayout, AResumeBeforeTheGraceFromLastActivityCancelsIt) {
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  auto lease = manager.hold();
+  vr_layout();
+  manager.stream_ends(manager_t::end_e::lost, clock - std::chrono::seconds {9});
+  lease.reset();
+  auto again = manager.hold();  // back within the 6 s left
+  timers.run_all();  // that grace, now stale
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(flag_on_disk());
+}
+
+TEST_F(FrametopVrLayout, ALayoutFromALaterSessionIsNeverStaleAgainstAnEarlierOne) {
+  // Frametop numbers its sends on its own clock: a clock that stepped back, or a new session, never
+  // makes every later layout stale.
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  auto first = layout();
+  first.seq = 1000;
+  ASSERT_EQ(manager.set_vr_layout(first), "");
+  lease.reset();
+  timers.run_all();
+  run_all_cleanups();
+  ASSERT_FALSE(flag_on_disk()) << "the session ended";
+  auto next = manager.hold();  // a new session
+  auto later = layout(true);
+  later.seq = 5;  // the sender's clock stepped back meanwhile
+  manager_t::vr_taken_e taken = manager_t::vr_taken_e::stale;
+  ASSERT_EQ(manager.set_vr_layout(later, &taken), "");
+  EXPECT_EQ(taken, manager_t::vr_taken_e::written);
+  EXPECT_FALSE(platform.get("B").on);
+}
+
+TEST_F(FrametopVrLayout, ALayoutFromAnotherBootOfItsSenderIsNotStale) {
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  auto first = layout();
+  first.seq = 1000, first.boot = "boot-1";
+  ASSERT_EQ(manager.set_vr_layout(first), "");
+  auto older = layout(true);
+  older.seq = 999, older.boot = "boot-1";
+  manager_t::vr_taken_e taken = manager_t::vr_taken_e::written;
+  ASSERT_EQ(manager.set_vr_layout(older, &taken), "");
+  EXPECT_EQ(taken, manager_t::vr_taken_e::stale) << "the same boot: older";
+  auto rebooted = layout(true);
+  rebooted.seq = 5, rebooted.boot = "boot-2";
+  ASSERT_EQ(manager.set_vr_layout(rebooted, &taken), "");
+  EXPECT_EQ(taken, manager_t::vr_taken_e::written);
+}
+
+TEST_F(FrametopVrLayout, APlanAndItsRecheckWriteInsideTheDesktopsWriteBoundary) {
+  bool inside = false;
+  int calls = 0, outside = 0;
+  display_write = [&](const std::function<void()> &write) {
+    ++calls;
+    inside = true;
+    write();
+    inside = false;
+    return true;
+  };
+  platform.refuse_when = [&](const std::vector<target_t> &) {
+    if (!inside) ++outside;
+    return std::string {};
+  };
+  auto manager = make();
+  manager.set_pause([](auto) {});
+  auto first = manager.hold();
+  auto second = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");  // (the service's route runs this one in it)
+  const int before = calls;
+  outside = 0;  // (from here: the plan and the recheck)
+  ASSERT_EQ(manager.set_plan(off("B")), "");
+  ASSERT_FALSE(platform.get("B").on);
+  second.reset();  // one stream ends while another goes on: a recheck
+  ASSERT_FALSE(timers.pending.empty());
+  timers.run_all();
+  EXPECT_EQ(calls - before, 2) << "the plan, and the recheck";
+  EXPECT_EQ(outside, 0) << "every write of the plan and the recheck inside the boundary";
+  display_write = [](const std::function<void()> &) {
+    return false;  // busy the whole while
+  };
+  auto busy = make();
+  EXPECT_TRUE(busy.set_plan(controlled()).starts_with(manager_t::busy));
+}
+
+TEST(FrametopVrLayoutRoute, TheAnchorIsRangeChecked) {
+  std::string error;
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {}, "anchor": {"id": "A", "x": 70000, "y": 0}})"), &error));
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {}, "anchor": {"id": "A", "x": 0, "y": -9999999999}})"), &error));
+  EXPECT_TRUE(vr_layout_from_json(json::parse(R"({"virtual": {}, "anchor": {"id": "A", "x": -65535, "y": 65535}})"), &error));
+  EXPECT_FALSE(vr_layout_from_json(json::parse(R"({"virtual": {}, "boot": 7})"), &error));
+  EXPECT_EQ(vr_layout_from_json(json::parse(R"({"virtual": {}, "boot": "abc-1"})"), &error)->boot, "abc-1");
+}
+
+TEST_F(FrametopVrLayout, AWriteAndItsRollbackStayWithinTheirBudget) {
+  // Each KScreen query takes 3 s (or stops at its deadline), and the desktop ignores the write: the
+  // check and the rollback end within vr_write_budget, so the POST's answer gets back in time.
+  std::chrono::steady_clock::time_point clock {std::chrono::hours {1}};
+  auto manager = make();
+  manager.set_clock([&] {
+    return clock;
+  });
+  manager.set_pause([&](std::chrono::milliseconds wait) {
+    clock += wait;
+  });
+  auto lease = manager.hold();
+  platform.deaf = true;
+  platform.each_read = [&] {
+    const auto took = std::chrono::seconds {3};
+    clock = platform.until ? std::min<std::chrono::steady_clock::time_point>(clock + took, std::max(clock, *platform.until)) : clock + took;
+  };
+  const auto started = clock;
+  EXPECT_NE(manager.set_vr_layout(layout(true)), "") << "it didn't take";
+  platform.each_read = nullptr;
+  EXPECT_LE(clock - started, manager_t::vr_write_budget);
+}

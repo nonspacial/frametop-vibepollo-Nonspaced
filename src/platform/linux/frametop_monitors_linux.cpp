@@ -144,7 +144,8 @@ namespace platf {
     }
     if (std::string_view {linux_display::backend().capabilities().backend_name} == "kscreen-vkms") {
       return std::make_unique<frametop_monitors_kscreen::platform_t>(std::make_unique<kscreen_t>(), host_virtual_output,
-                                                                     std::make_unique<kwin_windows_t>());
+                                                                     std::make_unique<kwin_windows_t>(),
+                                                                     linux_private_display::session_owner());
     }
     return nullptr;
   }
