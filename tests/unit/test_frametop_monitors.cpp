@@ -2631,6 +2631,36 @@ TEST_F(FrametopVrLayout, HiddenThenShownAgainWhileAVirtualOneStreams) {
   EXPECT_EQ(rel("B"), B_VR) << "placed as the layout has it";
 }
 
+TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
+  // Frametop #23 (Sol S9, round 3): both real monitors' panels hidden while the virtual monitor streams,
+  // then "Let Frametop control ... displays" turned off: the plan let go, and Frametop's switch-off layout
+  // (only the virtual monitor, against the desk). No real monitor is on to tie its frame to, so it's tied
+  // to the desk record, and the real monitors the VR layout turned off come back on at their desk places
+  // in that same write.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold();
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  vr_layout_t hidden;
+  hidden.real_monitors = true;
+  hidden.off = {"A", "B"};
+  hidden.hidden = {"A", "B"};
+  hidden.virtual_monitors["frametop-pc-2"] = {0, 0};
+  hidden.clients["frametop-pc-2"] = "u2";
+  ASSERT_EQ(manager.set_vr_layout(hidden), "");
+  ASSERT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", false}}}, {"B", {{"on", false}}}}}, {"others_off", true}}), "");
+  ASSERT_FALSE(platform.get("A").on);
+  ASSERT_FALSE(platform.get("B").on);
+  ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");  // the switch off: the plan let go
+  auto body = virtual_only();
+  body.anchor.emplace("A", vr_point_t {0, 0});  // (Frametop's: the desk's primary at its desk place)
+  EXPECT_EQ(manager.set_vr_layout(body), "") << "tied to the desk record: taken";
+  EXPECT_TRUE(platform.get("A").on);
+  EXPECT_TRUE(platform.get("B").on);
+  EXPECT_EQ(rel("B"), (json {{"x", 2560}, {"y", 0}})) << "back on its desk place beside A";
+  EXPECT_EQ(rel("Virtual-1"), (json {{"x", 326}, {"y", -1271}}));
+}
+
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
   // The write turns A, the primary, off (KDE hands the primary to B) and doesn't check out: the
   // rollback turns A on and makes it the primary again, and checks it is.

@@ -26,6 +26,7 @@
  *   the first one on) stays on where it is (`kept_on`), unless a virtual output stays on and the real
  *   monitors are off for hidden panels (the switch on, `hidden`: Frametop's #23, every real monitor's
  *   panel hidden while a virtual monitor streams); with no real monitor's panel at all, one stays on.
+ *   With every real monitor off and the switch off, the desk record ties it (an anchor at its desk place).
  *   With every real monitor off, a live virtual monitor it places ties the frame while `hidden` names
  *   any, and while it places a real one that's still off (shown again, the plan turning it on).
  * - The primary Frametop names (`primary_named`, with the switch on: a real monitor's id or a virtual
@@ -148,6 +149,15 @@ namespace frametop_monitors {
         if (const auto live = output ? on_at(find_in(in.live.virtual_outputs, *output)) : std::nullopt) {
           return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, *output};
         }
+      }
+    }
+    // The switch off with every real monitor off (their panels hidden while a virtual one streamed: Frametop
+    // #23, Sol S9): the frame is the desk record's, an anchor of it at its desk place, and the write turns
+    // the real monitors the VR layout turned off back on there (the off-transition, below).
+    if (!in.layout.real_monitors && in.desk) {
+      for (const auto &[id, p] : anchors) {
+        const auto *was = find_in(*in.desk, id);
+        if (const auto desk = was && was->on ? live_place(*was) : std::nullopt) return std::pair {vr_point_t {desk->x - p.x, desk->y - p.y}, id};
       }
     }
     // No real monitor it places is on: the layout's top left at the primary's top right.
