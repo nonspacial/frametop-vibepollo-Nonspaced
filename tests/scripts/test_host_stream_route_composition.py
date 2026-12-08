@@ -105,6 +105,14 @@ std::uint64_t last_launch_trace_id = 0, last_resume_trace_id = 0;
 void launch(int &, resp_https_t, req_https_t, int, std::uint64_t trace_id = 0) { ++launches; last_launch_trace_id = trace_id; }
 void resume(int &, resp_https_t, req_https_t, int, bool = true, bool = false, std::uint64_t trace_id = 0) { ++resumes; last_resume_trace_id = trace_id; }
 void cancel(resp_https_t,req_https_t){++cancels;}
+// Frametop's unsettled-desk refusal (nvhttp.cpp) is outside this composition: a switch, counted.
+bool refuse_frametop_launch = false;
+int frametop_refusal_checks = 0;
+bool refuse_unsettled_frametop_launch(const resp_https_t &response, const req_https_t &, const std::map<std::string,std::string> &) {
+  ++frametop_refusal_checks;
+  if (refuse_frametop_launch) response->write("<root status_code=\"503\"/>");
+  return refuse_frametop_launch;
+}
 void createWebRTCSession(resp_https_t, req_https_t) { ++web_sessions; }
 bool authenticate(resp_https_t response, req_https_t request) {
   if (!request->authenticated) response->status = 401;
@@ -156,6 +164,17 @@ nv_checks = r'''
   check(resumes == before_fresh_resume + 1 && last_resume_trace_id != 0 &&
         !dispatch::include_request_identity_log_fields(last_resume_trace_id),
         "real resume route supplies a redacted request-detail logging context");
+  refuse_frametop_launch = true;
+  const int before_refused = launches + resumes, checks_before_refused = frametop_refusal_checks;
+  for (const auto *operation : {"launch", "resume"}) {
+    auto refused = std::make_shared<Response>();
+    https_server.resource[std::string("^/") + operation + "$"]["GET"](refused, std::make_shared<Request>());
+    blocking_route_pool.run();
+    check(refused->body.find("503") != std::string::npos, "real launch/resume route writes the Frametop refusal");
+  }
+  check(launches + resumes == before_refused && frametop_refusal_checks == checks_before_refused + 2,
+        "real launch/resume route stops at a Frametop refusal before launching");
+  refuse_frametop_launch = false;
 }
 void web_routes() {
   thread_pool_util::ThreadPool blocking_route_pool;

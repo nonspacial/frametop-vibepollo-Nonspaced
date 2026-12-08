@@ -583,7 +583,22 @@ for operation, end_marker in (
     forbid(body, "revert_locked(", f"no inline restoration in {operation}")
     forbid(body, "manager.mutex", f"no display transaction lock in {operation}")
 forbid(private_display, ").detach()", "owned restore worker lifetime")
-require(doctor_body, "helper_budget_available(helper_reply_timeout)", "full helper drain budget")
+# The full helper drain budget: a helper is spawned only while the restore deadline still covers the
+# reply time it will be given. Mutations (and unbounded queries) get the whole helper_reply_timeout;
+# a read-only query with its own absolute deadline gets what is left of that, never more than
+# helper_reply_timeout, and its helper's deadline is capped to it, so the budget checked is the
+# budget drained.
+require(doctor_body, "if (!until) return helper_reply_timeout;", "full helper drain budget for mutations")
+require(doctor_body, "std::chrono::steady_clock::duration::zero(), helper_reply_timeout);", "helper drain budget never exceeds the reply timeout")
+require(doctor_body, "helper_budget_available(reply_timeout())", "full helper drain budget")
+if not (
+    doctor_body.index("std::shared_lock {topology_mutation_gate}")
+    < doctor_body.rindex("helper_budget_available(reply_timeout())")
+    < doctor_body.index("g_subprocess_newv(")
+):
+    raise AssertionError("helper drain budget must be rechecked after mutation admission, before the spawn")
+require(doctor_body, "auto deadline = std::chrono::steady_clock::now() + helper_reply_timeout;", "helper reply deadline")
+require(doctor_body, "if (until) deadline = std::min(deadline, *until);", "helper deadline within the checked budget")
 require(doctor_body, "helper_completion_unknown.store(true", "uncertain completion fences later mutations")
 if not doctor_body.index("helper_completion_unknown.store(true") < doctor_body.index("std::unique_lock mutation_barrier"):
     raise AssertionError("standalone helper uncertainty must publish before draining the mutation gate")
