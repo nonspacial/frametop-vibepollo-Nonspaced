@@ -217,7 +217,7 @@ namespace frametop_monitors {
         if (was) {  // the off-transition: back as the desk record has it
           if (const auto p = was->on ? live_place(*was) : std::nullopt) {
             out.outputs[m.id] = {true, *p};
-            // the desk's primary brought back off: the primary again in this write, and checked (KDE handed
+            // the desk's primary brought back on: the primary again in this write, and checked (KDE handed
             // it on while it was off, to a virtual output: Frametop #23, Sol S16)
             if (was->primary && !m.on) out.primary = m.id;
           } else if (m.on) {
