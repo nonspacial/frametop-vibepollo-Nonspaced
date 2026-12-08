@@ -12,6 +12,8 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rtsp_stream {
@@ -61,6 +63,11 @@ namespace platf::linux_private_display {
     remote_display_topology::mode_t &mode
   );
 
+  /** Desktop scale the topology writer will give each client's reserved output at its mode, from one KScreen query. */
+  std::unordered_map<std::string, double> remote_resolve_layout_scales(
+    const std::vector<std::pair<std::string, remote_display_topology::mode_t>> &clients
+  );
+
   /** Atomically apply the coordinator's complete physical/client desktop graph. */
   bool remote_apply_composed_topology(
     const std::vector<remote_display_topology::node_t> &nodes
@@ -82,6 +89,11 @@ namespace platf::linux_private_display {
   /** Identify an output backed by the managed kernel driver. */
   bool is_kernel_output(const std::string &output_name);
   std::optional<std::string> output_for_client(const std::string &client_uuid);
+  /** The scale a client's output had when last seen on (kept across restarts), if any. */
+  std::optional<double> retained_client_scale(const std::string &client_uuid);
+  /** Whose desktop session this is ("UID:ROLE"): the saved display snapshot's owner, which Frametop's
+   *  desk layout record is bound to as well. */
+  std::string session_owner();
 
   /** Queue topology restoration through the session helper; true means accepted. */
   bool revert();
@@ -101,6 +113,21 @@ namespace platf::linux_private_display {
   /** Generation-fenced delayed restore with a lifecycle-specific diagnostic reason. */
   void schedule_revert(std::chrono::milliseconds delay, std::string reason);
   void cancel_scheduled_revert();
+  /// Frametop's desk layout is written after the display cleanup it asked for. The ticket the
+  /// newest restore was submitted with (0: none yet).
+  std::uint64_t last_cleanup_ticket();
+  /// The ticket the start-up recovery of saved topology was submitted with (0: none queued).
+  std::uint64_t recovery_ticket();
+  /// Waits up to `timeout` for the restore submitted as `ticket` to have run or been dropped
+  /// (or the one that replaced it). Call without the stream lifecycle gate (restores take it).
+  bool wait_cleanup(std::uint64_t ticket, std::chrono::milliseconds timeout);
+  /// Frametop: whether each output is retired: gone, disconnected, off, or reserved by a client
+  /// again (not Frametop's released one any more). False when KScreen can't be read.
+  bool outputs_retired(const std::vector<std::string> &names);
+  /// Frametop: disconnects each released managed output by name that no client reserves, once
+  /// another output can be captured (as remote_remove_owned_display does). True when all are
+  /// retired after. Call under the stream lifecycle gate.
+  bool retire_released_outputs(const std::vector<std::string> &names);
 
   /** Drain standalone restoration or cancel pending machine-host work before teardown. */
   void shutdown_restore_worker(bool drain);
@@ -124,5 +151,7 @@ namespace platf::linux_private_display {
   /// kscreen-doctor arguments applied under the same gates as every display change here
   /// (through the session broker from the machine service). "" when applied, else why not.
   std::optional<nlohmann::json> kscreen_configuration();
+  /// As kscreen_configuration(), its helper's answer given up on at `deadline` (read-only).
+  std::optional<nlohmann::json> kscreen_configuration(std::chrono::steady_clock::time_point deadline);
   std::string kscreen_apply(const std::vector<std::string> &arguments);
 }  // namespace platf::linux_private_display

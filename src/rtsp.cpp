@@ -1386,6 +1386,7 @@ namespace rtsp_stream {
 
       for (auto &slot : to_cleanup) {
         stream::session::mark_client_disconnected(*slot);
+        stream::session::mark_ended_by_host(*slot);
         if (graceful) {
           stream::session::graceful_stop(*slot);
         } else {
@@ -1469,6 +1470,7 @@ namespace rtsp_stream {
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
 #endif
       for (auto &session : to_cleanup) {
+        stream::session::mark_ended_by_host(*session);
         stream::session::stop(*session);
         stream::session::join(*session, lifecycle_lock_held);
       }

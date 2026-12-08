@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -32,6 +33,11 @@ namespace platf::linux_private_display {
         }
       }
       last_generation_ = generation;
+      if (pending_) {
+        // The replaced request's work rides on this one (wait_settled() follows it).
+        successor_[pending_->generation] = generation;
+        if (successor_.size() > 256) successor_.erase(successor_.begin());
+      }
       pending_ = request_t {generation, std::chrono::steady_clock::now() + delay, std::move(task)};
       cv_.notify_all();
       return true;
@@ -41,12 +47,26 @@ namespace platf::linux_private_display {
       std::lock_guard lock {mutex_};
       last_generation_ = std::max(last_generation_, generation);
       if (pending_ && pending_->generation <= generation) pending_.reset();
-      cv_.notify_all();
+      cv_.notify_all();  // a wait_settled() for a dropped request is over
     }
 
     void drain() {
       std::unique_lock lock {mutex_};
       cv_.wait(lock, [&] { return !pending_ && !executing_; });
+    }
+
+    // Frametop's desk layout: waits at most `timeout` for the work submitted as `generation`
+    // to have run or been dropped. Only that work: a request that replaced its pending one
+    // carries it, so that one is followed; any other newer request isn't waited for.
+    bool wait_settled(std::uint64_t generation, std::chrono::milliseconds timeout) {
+      std::unique_lock lock {mutex_};
+      return cv_.wait_for(lock, timeout, [&] {
+        auto carrier = generation;
+        for (auto next = successor_.find(carrier); next != successor_.end(); next = successor_.find(carrier)) {
+          carrier = next->second;
+        }
+        return !(pending_ && pending_->generation == carrier) && !(executing_ && executing_generation_ == carrier);
+      });
     }
 
     // Called by the owning host shutdown thread, after closing mutation admission.
@@ -82,6 +102,7 @@ namespace platf::linux_private_display {
         auto task = std::move(pending_->task);
         pending_.reset();
         executing_ = true;
+        executing_generation_ = generation;
         lock.unlock();
         try {
           task(stop);
@@ -103,6 +124,8 @@ namespace platf::linux_private_display {
     std::uint64_t last_generation_ {0};
     bool stopping_ {false};
     bool executing_ {false};
+    std::uint64_t executing_generation_ {0};
+    std::map<std::uint64_t, std::uint64_t> successor_;  // a replaced request -> the one that replaced it
     std::jthread worker_;
   };
 }  // namespace platf::linux_private_display

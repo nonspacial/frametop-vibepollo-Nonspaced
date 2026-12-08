@@ -9,6 +9,7 @@
 #include "src/remote_display_topology.h"
 #include "src/platform/linux/private_display_resume_policy.h"
 #include "src/platform/linux/private_display_capacity.h"
+#include "src/platform/linux/private_display_layout_policy.h"
 #include "src/platform/linux/private_display_cleanup_policy.h"
 
 namespace {
@@ -233,6 +234,234 @@ TEST(RemoteDisplayTopology, RemoteMonitorUsesLogicalFootprintOfScaledPhysicalDes
   ASSERT_EQ(composed.size(), 2);
   EXPECT_EQ(composed[0].configured_mode.width, 3840);
   EXPECT_EQ(composed[1].x, 1920);
+}
+
+namespace {
+  // KWin places outputs in logical units: a 3840x2160 output at scale 1.7
+  // occupies 2259x1271 of the desktop.
+  struct scaled_desktop_t {
+    remote_display_topology::coordinator_t coordinator;
+    std::vector<remote_display_topology::node_t> composed;
+    int scale_queries = 0;
+    bool kscreen_readable = true;
+    remote_display_topology::mode_t mode {3840, 2160, 90};  // each virtual monitor's
+
+    void start(const nlohmann::json &placements = nlohmann::json::object()) {
+      remote_display_topology::node_t physical {
+        .id = "physical-one",
+        .label = "Scaled Host Display",
+        .physical = true,
+        .active = true,
+        .configured_mode = {3840, 2160, 60},
+      };
+      physical.layout_width = 3072;
+      physical.layout_height = 1728;
+      coordinator.set_physical_baseline({physical});
+      coordinator.set_layout(layout(placements));
+      coordinator.set_runtime_callbacks({
+        .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+        .resolve_layout_scales = [this](const auto &clients) {
+          ++scale_queries;
+          std::unordered_map<std::string, double> scales;
+          if (kscreen_readable) {
+            for (const auto &[uuid, _] : clients) scales.emplace(uuid, 1.7);
+          }
+          return scales;
+        },
+        .apply_composed_topology = [this](const auto &nodes) {
+          composed = nodes;
+          return true;
+        },
+        .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+          return std::optional<std::string> {uuid};
+        },
+      });
+      ASSERT_TRUE(coordinator.activate_or_resume("one", "One", mode, 1).ready);
+      ASSERT_TRUE(coordinator.activate_or_resume("two", "Two", mode, 1).ready);
+    }
+  };
+
+  const remote_display_topology::node_t *composed_node(const std::vector<remote_display_topology::node_t> &nodes, const std::string &id) {
+    const auto node = std::find_if(nodes.begin(), nodes.end(), [&](const auto &candidate) { return candidate.id == id; });
+    return node == nodes.end() ? nullptr : &*node;
+  }
+
+  nlohmann::json snapshot_node(const nlohmann::json &snapshot, const std::string &id) {
+    for (const auto &node : snapshot["nodes"]) {
+      if (node["id"] == id) return node;
+    }
+    return nullptr;
+  }
+}  // namespace
+
+TEST(RemoteDisplayTopology, ScaledVirtualMonitorTakesItsLogicalFootprint) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  ASSERT_EQ(desktop.composed.size(), 3);
+  const auto *one = composed_node(desktop.composed, "one");
+  ASSERT_NE(one, nullptr);
+  EXPECT_EQ(one->layout_width, 2259);
+  EXPECT_EQ(one->layout_height, 1271);
+  ASSERT_TRUE(one->scale);
+  EXPECT_DOUBLE_EQ(*one->scale, 1.7);
+  EXPECT_EQ(one->configured_mode.width, 3840);
+  EXPECT_EQ(one->configured_mode.height, 2160);
+}
+
+TEST(RemoteDisplayTopology, AScaledVirtualMonitorsFootprintRoundsUpAsKWinsDoes) {
+  // 1920 / 1.7 = 1129.4: KWin's output takes 1130, as every other logical size here is rounded
+  // (frametop_vr_topology.h's logical_width), so the next one starts where it ends, with no overlap.
+  scaled_desktop_t desktop;
+  desktop.mode = {1920, 1080, 90};
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  EXPECT_EQ(one->layout_width, 1130);
+  EXPECT_EQ(one->layout_height, 636);
+  EXPECT_EQ(two->x, one->x + 1130);
+}
+
+TEST(RemoteDisplayTopology, AppendedScaledVirtualMonitorsTouch) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  EXPECT_EQ(one->x, 3072);
+  EXPECT_EQ(two->x, one->x + 2259);
+  EXPECT_EQ(two->y, one->y);
+}
+
+TEST(RemoteDisplayTopology, SavedAboveAndBelowPlacementsUseScaledVirtualFootprints) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start({
+    {"one", {{"anchor_kind", "physical"}, {"anchor_id", "physical-one"}, {"edge", "above"}, {"alignment", "center"}, {"gap_px", 0}}},
+    {"two", {{"anchor_kind", "client"}, {"anchor_id", "one"}, {"edge", "below"}, {"alignment", "end"}, {"gap_px", 0}}},
+  }));
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  EXPECT_EQ(one->y, -1271);
+  EXPECT_EQ(one->x, (3072 - 2259) / 2);
+  EXPECT_EQ(two->y, one->y + 1271);
+  EXPECT_EQ(two->x, one->x);
+}
+
+TEST(RemoteDisplayTopology, SavedLeftAndRightPlacementsUseScaledVirtualFootprints) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start({
+    {"one", {{"anchor_kind", "physical"}, {"anchor_id", "physical-one"}, {"edge", "left"}, {"alignment", "end"}, {"gap_px", 0}}},
+    {"two", {{"anchor_kind", "physical"}, {"anchor_id", "physical-one"}, {"edge", "right"}, {"alignment", "center"}, {"gap_px", 0}}},
+  }));
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  EXPECT_EQ(one->x, -2259);
+  EXPECT_EQ(one->y, 1728 - 1271);
+  EXPECT_EQ(two->x, 3072);
+  EXPECT_EQ(two->y, (1728 - 1271) / 2);
+}
+
+TEST(RemoteDisplayTopology, ScaleIsQueriedOncePerAppliedCompositionAndNeverBySnapshot) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  EXPECT_EQ(desktop.scale_queries, 2);
+
+  const auto snapshot = desktop.coordinator.snapshot({});
+  EXPECT_EQ(desktop.scale_queries, 2);
+  const auto one = snapshot_node(snapshot, "one");
+  const auto two = snapshot_node(snapshot, "two");
+  const auto physical = snapshot_node(snapshot, "physical-one");
+  ASSERT_TRUE(one.is_object() && two.is_object() && physical.is_object());
+  EXPECT_EQ(one.value("layout_size", nlohmann::json {}), (nlohmann::json {{"width", 2259}, {"height", 1271}}));
+  EXPECT_EQ(one["mode"]["width"], 3840);
+  EXPECT_EQ(two["desired_position"]["x"], 3072 + 2259);
+  EXPECT_EQ(physical.value("layout_size", nlohmann::json {}), (nlohmann::json {{"width", 3072}, {"height", 1728}}));
+
+  ASSERT_TRUE(desktop.coordinator.reapply_composed_topology());
+  EXPECT_EQ(desktop.scale_queries, 3);
+}
+
+TEST(RemoteDisplayTopology, UnreadableScaleKeepsTheLastComposedScale) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  desktop.kscreen_readable = false;
+  ASSERT_TRUE(desktop.coordinator.reapply_composed_topology());
+  const auto *one = composed_node(desktop.composed, "one");
+  const auto *two = composed_node(desktop.composed, "two");
+  ASSERT_NE(one, nullptr);
+  ASSERT_NE(two, nullptr);
+  ASSERT_TRUE(two->scale);
+  EXPECT_DOUBLE_EQ(*two->scale, 1.7);
+  EXPECT_EQ(two->x, one->x + 2259);
+}
+
+TEST(RemoteDisplayTopology, LinuxWriterRefusesAClientComposedWithoutItsScale) {
+  using platf::linux_private_display::layout_policy::client_composed_without_scale;
+  remote_display_topology::node_t physical {.id = "physical-one", .physical = true, .active = true};
+  remote_display_topology::node_t shared {.id = "game", .preexisting = true, .active = true};
+  remote_display_topology::node_t scaled {.id = "one", .active = true};
+  scaled.scale = 1.7;
+  remote_display_topology::node_t unscaled {.id = "two", .active = true};
+
+  EXPECT_EQ(client_composed_without_scale({physical, shared, scaled}), std::nullopt);
+  EXPECT_EQ(client_composed_without_scale({physical, scaled, unscaled}), std::optional<std::string> {"two"});
+
+  // The first activation's scale read misses the new client: the composition
+  // the writer receives places it at pixel size, so the writer must refuse it.
+  scaled_desktop_t desktop;
+  desktop.coordinator.set_runtime_callbacks({
+    .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+    .resolve_layout_scales = [](const auto &) { return std::unordered_map<std::string, double> {}; },
+    .apply_composed_topology = [&desktop](const auto &nodes) {
+      desktop.composed = nodes;
+      return !client_composed_without_scale(nodes);
+    },
+    .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+      return std::optional<std::string> {uuid};
+    },
+  });
+  const auto refused = desktop.coordinator.activate_or_resume("one", "One", {3840, 2160, 90}, 1);
+  EXPECT_TRUE(refused.accepted);
+  EXPECT_FALSE(refused.ready);
+  EXPECT_TRUE(refused.retryable);
+}
+
+TEST(RemoteDisplayTopology, ScaleLeavesPhysicalNodesAndUnscaledPlatformsUnchanged) {
+  scaled_desktop_t desktop;
+  ASSERT_NO_FATAL_FAILURE(desktop.start());
+  const auto *physical = composed_node(desktop.composed, "physical-one");
+  ASSERT_NE(physical, nullptr);
+  EXPECT_EQ(physical->layout_width, 3072);
+  EXPECT_EQ(physical->layout_height, 1728);
+  EXPECT_FALSE(physical->scale);
+
+  // A platform without a layout scale (Windows) keeps composing in pixels.
+  remote_display_topology::coordinator_t pixels;
+  std::vector<remote_display_topology::node_t> pixel_nodes;
+  pixels.set_runtime_callbacks({
+    .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+    .apply_composed_topology = [&pixel_nodes](const auto &nodes) {
+      pixel_nodes = nodes;
+      return true;
+    },
+    .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) {
+      return std::optional<std::string> {uuid};
+    },
+  });
+  ASSERT_TRUE(pixels.activate_or_resume("one", "One", {3840, 2160, 60}, 1).ready);
+  ASSERT_TRUE(pixels.activate_or_resume("two", "Two", {3840, 2160, 60}, 1).ready);
+  const auto *pixel_one = composed_node(pixel_nodes, "one");
+  const auto *pixel_two = composed_node(pixel_nodes, "two");
+  ASSERT_NE(pixel_one, nullptr);
+  ASSERT_NE(pixel_two, nullptr);
+  EXPECT_FALSE(pixel_one->scale);
+  EXPECT_EQ(pixel_two->x, pixel_one->x + 3840);
 }
 
 TEST(RemoteDisplayTopology, RemoteMonitorExtendsPreexistingStreamedVirtualDisplay) {

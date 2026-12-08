@@ -2201,6 +2201,11 @@ if(Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_managed_app_focus_adapters.py"
                 --compiler "${CMAKE_CXX_COMPILER}" --node "${SUNSHINE_TEST_FOCUS_NODE}")
         set_tests_properties(regression_managed_app_focus_adapters PROPERTIES LABELS "component" TIMEOUT 60)
+        # Frametop's KWin window script (its desk layout on KDE), against a stand-in workspace.
+        add_test(NAME test_component_linux_frametop_kwin_windows_script
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_frametop_kwin_windows_script.py"
+                --node "${SUNSHINE_TEST_FOCUS_NODE}" --repo "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+        set_tests_properties(test_component_linux_frametop_kwin_windows_script PROPERTIES LABELS "component" TIMEOUT 30)
     endif()
     add_test(NAME regression_windows_autofocus_foreground
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_windows_autofocus_foreground.py"

@@ -10,6 +10,7 @@
 
 #include "src/frametop_monitors.h"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,19 +35,44 @@ namespace platf::frametop_monitors_kscreen {
   struct link_t {
     virtual ~link_t() = default;
     virtual std::optional<nlohmann::json> query() = 0;
+    /// As query(), giving up at `deadline`.
+    virtual std::optional<nlohmann::json> query_until(std::chrono::steady_clock::time_point) {
+      return query();
+    }
     /// "" when applied, else why not.
     virtual std::string apply(const std::vector<std::string> &arguments) = 0;
   };
 
+  /// How this reaches KWin's windows: the window runner (frametop_kwin_windows.h), given {"list"}
+  /// or {"move", ARG...}; its answer, or nullopt when there was none.
+  struct windows_link_t {
+    virtual ~windows_link_t() = default;
+    virtual std::optional<nlohmann::json> run(const std::vector<std::string> &arguments) = 0;
+  };
+
   class platform_t final: public frametop_monitors::platform_t {
   public:
-    platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual);
+    /// `owner`: whose desktop session this is (private display's snapshot owner, "UID:ROLE").
+    platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
+               std::unique_ptr<windows_link_t> windows = nullptr, std::string owner = {});
     std::string backend() const override;
     std::optional<inventory_t> inventory() override;
+    std::optional<inventory_t> inventory_until(std::chrono::steady_clock::time_point deadline) override;
     std::string apply(const std::vector<target_t> &targets, const inventory_t &now) override;
+    /// KScreen's place is the whole of it (position, scale, rotation, priority).
+    bool keeps_desk_layout() const override;
+    /// The session's UID and role, as given: a desk layout record is that session's.
+    std::string session_owner() const override;
+    /// KWin's windows, through the window runner (none without one).
+    std::optional<std::vector<frametop_monitors::window_t>> windows() override;
+    /// At most frametop_kwin_windows::max_moves to a run: the script's answers, a move it can't be
+    /// given counted as left; a run without an answer neither moved nor left, with the error.
+    frametop_monitors::windows_moved_t move_windows(const std::vector<frametop_monitors::window_move_t> &moves) override;
 
   private:
     std::unique_ptr<link_t> link_;
+    std::unique_ptr<windows_link_t> windows_;
     std::function<bool(const std::string &)> is_virtual_;
+    std::string owner_;
   };
 }  // namespace platf::frametop_monitors_kscreen

@@ -18,6 +18,9 @@ const { t } = useI18n();
 const store = useConfigStore();
 const { config, isWindows10Host } = storeToRefs(store);
 const platform = computed(() => (config.value as any)?.platform || '');
+const showRemoteMonitorOptions = computed(
+  () => platform.value === 'windows' || platform.value === 'linux',
+);
 const ddConfigDisabled = computed(
   () => (config.value as any)?.dd_configuration_option === 'disabled',
 );
@@ -494,64 +497,59 @@ function selectVirtualDisplayLayout(v: unknown) {
               </n-checkbox>
             </div>
 
-            <PlatformLayout>
-              <template #windows>
-                <div
-                  class="mt-4 rounded-lg border border-dark/10 bg-surface/20 p-3 dark:border-light/10 sm:p-4"
-                >
-                  <div class="text-sm font-semibold">
-                    {{ $t('config.remote_monitor_options_title') }}
+            <div
+              v-if="showRemoteMonitorOptions"
+              class="mt-4 rounded-lg border border-dark/10 bg-surface/20 p-3 dark:border-light/10 sm:p-4"
+            >
+              <div class="text-sm font-semibold">
+                {{ $t('config.remote_monitor_options_title') }}
+              </div>
+              <p class="mt-1 text-[11px] leading-snug opacity-70">
+                {{ $t('config.remote_monitor_options_desc') }}
+              </p>
+              <div class="mt-4 space-y-4">
+                <n-checkbox v-model:checked="config.remote_monitor_mute_audio">
+                  <div class="flex flex-col">
+                    <span class="text-sm font-medium">
+                      {{ $t('config.remote_monitor_mute_audio') }}
+                    </span>
+                    <span class="mt-1 text-[11px] leading-snug opacity-70">
+                      {{ $t('config.remote_monitor_mute_audio_desc') }}
+                    </span>
                   </div>
-                  <p class="mt-1 text-[11px] leading-snug opacity-70">
-                    {{ $t('config.remote_monitor_options_desc') }}
-                  </p>
-                  <div class="mt-4 space-y-4">
-                    <n-checkbox v-model:checked="config.remote_monitor_mute_audio">
-                      <div class="flex flex-col">
-                        <span class="text-sm font-medium">
-                          {{ $t('config.remote_monitor_mute_audio') }}
-                        </span>
-                        <span class="mt-1 text-[11px] leading-snug opacity-70">
-                          {{ $t('config.remote_monitor_mute_audio_desc') }}
-                        </span>
-                      </div>
-                    </n-checkbox>
-                    <n-checkbox v-model:checked="config.remote_monitor_disconnect_on_stream_end">
-                      <div class="flex flex-col">
-                        <span class="text-sm font-medium">
-                          {{ $t('config.remote_monitor_disconnect_on_stream_end') }}
-                        </span>
-                        <span class="mt-1 text-[11px] leading-snug opacity-70">
-                          {{ $t('config.remote_monitor_disconnect_on_stream_end_desc') }}
-                        </span>
-                      </div>
-                    </n-checkbox>
-                    <n-checkbox
-                      v-model:checked="config.remote_monitor_disconnect_on_client_disconnect"
-                    >
-                      <div class="flex flex-col">
-                        <span class="text-sm font-medium">
-                          {{ $t('config.remote_monitor_disconnect_on_client_disconnect') }}
-                        </span>
-                        <span class="mt-1 text-[11px] leading-snug opacity-70">
-                          {{ $t('config.remote_monitor_disconnect_on_client_disconnect_desc') }}
-                        </span>
-                      </div>
-                    </n-checkbox>
-                    <n-checkbox v-model:checked="config.remote_monitor_terminate_on_first_request">
-                      <div class="flex flex-col">
-                        <span class="text-sm font-medium">
-                          {{ $t('config.remote_monitor_terminate_on_first_request') }}
-                        </span>
-                        <span class="mt-1 text-[11px] leading-snug opacity-70">
-                          {{ $t('config.remote_monitor_terminate_on_first_request_desc') }}
-                        </span>
-                      </div>
-                    </n-checkbox>
+                </n-checkbox>
+                <n-checkbox v-model:checked="config.remote_monitor_disconnect_on_stream_end">
+                  <div class="flex flex-col">
+                    <span class="text-sm font-medium">
+                      {{ $t('config.remote_monitor_disconnect_on_stream_end') }}
+                    </span>
+                    <span class="mt-1 text-[11px] leading-snug opacity-70">
+                      {{ $t('config.remote_monitor_disconnect_on_stream_end_desc') }}
+                    </span>
                   </div>
-                </div>
-              </template>
-            </PlatformLayout>
+                </n-checkbox>
+                <n-checkbox v-model:checked="config.remote_monitor_disconnect_on_client_disconnect">
+                  <div class="flex flex-col">
+                    <span class="text-sm font-medium">
+                      {{ $t('config.remote_monitor_disconnect_on_client_disconnect') }}
+                    </span>
+                    <span class="mt-1 text-[11px] leading-snug opacity-70">
+                      {{ $t('config.remote_monitor_disconnect_on_client_disconnect_desc') }}
+                    </span>
+                  </div>
+                </n-checkbox>
+                <n-checkbox v-model:checked="config.remote_monitor_terminate_on_first_request">
+                  <div class="flex flex-col">
+                    <span class="text-sm font-medium">
+                      {{ $t('config.remote_monitor_terminate_on_first_request') }}
+                    </span>
+                    <span class="mt-1 text-[11px] leading-snug opacity-70">
+                      {{ $t('config.remote_monitor_terminate_on_first_request_desc') }}
+                    </span>
+                  </div>
+                </n-checkbox>
+              </div>
+            </div>
 
             <div
               class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"

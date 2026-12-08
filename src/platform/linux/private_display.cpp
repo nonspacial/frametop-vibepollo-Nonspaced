@@ -6,6 +6,7 @@
 #include "private_display.h"
 #include "session_backend.h"
 #include "private_display_capacity.h"
+#include "private_display_layout_policy.h"
 #include "display_restore_capture.h"
 
 #include "display_helper_process.h"
@@ -169,15 +170,27 @@ namespace platf::linux_private_display {
       return result;
     }
 
-    command_result_t run_doctor(const std::vector<std::string> &arguments, const bool mutating = false) {
+    // `until`: when the helper's answer is given up on at the latest (a read-only query's own
+    // deadline, so a reply timer that starts late can't run past it); else helper_reply_timeout.
+    command_result_t run_doctor(const std::vector<std::string> &arguments, const bool mutating = false,
+                                const std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
       command_result_t result;
+      const auto reply_timeout = [&]() -> std::chrono::steady_clock::duration {
+        if (!until) return helper_reply_timeout;
+        return std::clamp<std::chrono::steady_clock::duration>(*until - std::chrono::steady_clock::now(),
+                                                               std::chrono::steady_clock::duration::zero(), helper_reply_timeout);
+      };
+      if (until && reply_timeout() <= std::chrono::steady_clock::duration::zero()) {
+        result.stderr_text = "the query's deadline has passed";
+        return result;
+      }
       auto target_mutation = mutating ? display_target::leases().begin_mutation() : display_target::registry_t::mutation_t {};
       if (mutating && !target_mutation) { result.stderr_text = "Exact target borrowers still hold display leases."; return result; }
       if (linux_display::hyprland_kms_session()) {
         result.stderr_text = "KScreen operations are unsupported by the Hyprland KMS backend";
         return result;
       }
-      if (!helper_budget_available(helper_reply_timeout)) {
+      if (!helper_budget_available(reply_timeout())) {
         result.stderr_text = "display helper fenced, restore superseded, or insufficient reply budget";
         return result;
       }
@@ -220,7 +233,7 @@ namespace platf::linux_private_display {
 
       // Revalidate after admission: a concurrent mutation may have fenced
       // helper completion, or the queued restore was superseded meanwhile.
-      if (!helper_budget_available(helper_reply_timeout)) {
+      if (!helper_budget_available(reply_timeout())) {
         result.stderr_text = "display helper admission superseded or fenced";
         return result;
       }
@@ -245,6 +258,7 @@ namespace platf::linux_private_display {
       }
 
       auto deadline = std::chrono::steady_clock::now() + helper_reply_timeout;
+      if (until) deadline = std::min(deadline, *until);
       result = helper_process::communicate_until(process, deadline, std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr);
       if (mutating && result.completion_unknown) {
         target_mutation.completion_unknown();
@@ -258,8 +272,8 @@ namespace platf::linux_private_display {
       return result;
     }
 
-    std::optional<json> query_configuration() {
-      const auto result = run_doctor({"-j"});
+    std::optional<json> query_configuration(const std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
+      const auto result = run_doctor({"-j"}, false, until);
       if (!result.success) {
         BOOST_LOG(warning) << "Linux private display: unable to query KScreen: " << result.stderr_text;
         return std::nullopt;
@@ -907,6 +921,29 @@ namespace platf::linux_private_display {
       return saved;
     }
 
+    // The scale a composed topology gives an owned client output. A preserved
+    // scale uses the retained value while the output is new or disabled, and
+    // the output's current scale otherwise.
+    double owned_client_scale(
+      state_t &manager,
+      const std::string &identity,
+      const json *output,
+      const remote_display_topology::mode_t &mode
+    ) {
+      const auto saved_scale =
+        config::video.dd.virtual_display_scale_percent == 0 && output &&
+            (manager.newly_connected_reservations.contains(identity) || !enabled(*output)) ?
+          retained_scale(manager, identity) :
+          std::nullopt;
+      return virtual_display_scale::effective_factor(
+        config::video.dd.virtual_display_scale_percent,
+        static_cast<std::uint32_t>(std::max(1, mode.width)),
+        static_cast<std::uint32_t>(std::max(1, mode.height)),
+        output ? output->value("scale", 1.0) : 1.0,
+        saved_scale
+      );
+    }
+
     void remember_scale(state_t &manager, const std::string &identity, const json *output) {
       if (!output || !connected(*output) || !enabled(*output)) {
         return;
@@ -1160,6 +1197,14 @@ namespace platf::linux_private_display {
     }
   }  // namespace
 
+  namespace {
+    // Frametop's desk layout waits for restores by the ticket they were submitted with.
+    std::atomic<std::uint64_t> last_submitted_ticket {0};
+    std::atomic<std::uint64_t> startup_recovery_ticket {0};
+  }  // namespace
+
+  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset, std::uint64_t *ticket = nullptr);
+
   bool initialize() {
     auto target_mutation = display_target::leases().begin_mutation();
     if (!target_mutation) return false;
@@ -1187,7 +1232,9 @@ namespace platf::linux_private_display {
       // Hot-unplug can precede KWin's final baseline reapply. The durable
       // marker owns that unfinished restore even after every private output
       // has disconnected; never refresh it from the interrupted topology.
-      schedule_revert({}, "recover saved topology after host restart");
+      std::uint64_t ticket = 0;
+      (void) dispatch_restore({}, "recover saved topology after host restart", false, &ticket);
+      startup_recovery_ticket.store(ticket, std::memory_order_release);
       BOOST_LOG(info) << "Linux private display: queued saved topology recovery for the current session.";
       return true;
     }
@@ -2019,6 +2066,32 @@ namespace platf::linux_private_display {
     }
   }
 
+  std::unordered_map<std::string, double> remote_resolve_layout_scales(
+    const std::vector<std::pair<std::string, remote_display_topology::mode_t>> &clients
+  ) {
+    std::unordered_map<std::string, double> scales;
+    const auto configuration = query_configuration();
+    if (!configuration) {
+      BOOST_LOG(warning) << "Linux Remote Monitor: KScreen could not be read to size client displays; "
+                         << "each keeps its last known scale for this layout.";
+      return scales;
+    }
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    for (const auto &[client_uuid, mode] : clients) {
+      const auto identity = client_reservation_identity(client_uuid);
+      const auto reservation = manager.reservations.find(identity);
+      const auto *output = reservation == manager.reservations.end() ? nullptr : find_output(*configuration, reservation->second);
+      if (!output || !connected(*output)) {
+        BOOST_LOG(warning) << "Linux Remote Monitor: client '" << client_uuid
+                           << "' has no connected output to size; it keeps its last known scale for this layout.";
+        continue;
+      }
+      scales.emplace(client_uuid, owned_client_scale(manager, identity, output, mode));
+    }
+    return scales;
+  }
+
   bool remote_apply_composed_topology(
     const std::vector<remote_display_topology::node_t> &nodes
   ) {
@@ -2031,6 +2104,11 @@ namespace platf::linux_private_display {
     // saved pre-stream topology is the authoritative way to disable its output.
     if (nodes.empty()) {
       return revert();
+    }
+    if (const auto unscaled = layout_policy::client_composed_without_scale(nodes)) {
+      BOOST_LOG(warning) << "Linux Remote Monitor: client '" << *unscaled
+                         << "' was laid out before its scale was known; the layout is retried rather than applied with a gap.";
+      return false;
     }
 
     auto configuration = query_configuration();
@@ -2181,19 +2259,9 @@ namespace platf::linux_private_display {
       if (entry.owned_client) {
         activate_arguments.push_back(prefix + "mode." + entry.mode_id);
         activate_arguments.push_back(prefix + "vrrpolicy.always");
-        const auto *output = find_output(*configuration, entry.name);
-        const auto saved_scale =
-          config::video.dd.virtual_display_scale_percent == 0 && output &&
-              (manager.newly_connected_reservations.contains(entry.identity) || !enabled(*output)) ?
-            retained_scale(manager, entry.identity) :
-            std::nullopt;
-        entry.scale = virtual_display_scale::effective_factor(
-          config::video.dd.virtual_display_scale_percent,
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.width)),
-          static_cast<std::uint32_t>(std::max(1, entry.node.configured_mode.height)),
-          output ? output->value("scale", 1.0) : 1.0,
-          saved_scale
-        );
+        // The coordinator composed this output's logical footprint at
+        // node.scale (checked above); any other scale would open a gap or overlap.
+        entry.scale = *entry.node.scale;
         activate_arguments.push_back(prefix + "scale." + std::to_string(entry.scale));
         if (const auto *output = find_output(*configuration, entry.name); output_hdr_capable(output, entry.name)) {
           if (linux_hdr::requires_hdr_rearm(
@@ -2424,6 +2492,10 @@ namespace platf::linux_private_display {
     return true;
   }
 
+  std::string session_owner() {
+    return snapshot_owner();
+  }
+
   bool is_kernel_output(const std::string &output_name) {
     return is_managed_output(output_name);
   }
@@ -2437,6 +2509,12 @@ namespace platf::linux_private_display {
     std::lock_guard lock {manager.mutex};
     const auto reservation = manager.reservations.find(client_reservation_identity(client_uuid));
     return reservation == manager.reservations.end() ? std::nullopt : std::make_optional(reservation->second);
+  }
+
+  std::optional<double> retained_client_scale(const std::string &client_uuid) {
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    return retained_scale(manager, client_reservation_identity(client_uuid));
   }
 
   static bool revert_locked(
@@ -3002,7 +3080,7 @@ namespace platf::linux_private_display {
     }
   }  // namespace
 
-  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset) {
+  static bool dispatch_restore(std::chrono::milliseconds delay, std::string reason, bool reset, std::uint64_t *ticket) {
     if (process_shutdown_preserve_requested()) {
       return true;
     }
@@ -3113,6 +3191,10 @@ namespace platf::linux_private_display {
         }
       }, std::max(delay, std::chrono::milliseconds::zero()));
     if (!accepted) BOOST_LOG(warning) << "Linux display helper: restore request was not accepted.";
+    if (accepted) {
+      last_submitted_ticket.store(generation, std::memory_order_release);
+      if (ticket) *ticket = generation;
+    }
     return accepted;
   }
 
@@ -3132,6 +3214,71 @@ namespace platf::linux_private_display {
     auto &manager = state();
     const auto generation = manager.cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     manager.restore_dispatcher.cancel(generation);
+  }
+
+  std::uint64_t last_cleanup_ticket() {
+    return last_submitted_ticket.load(std::memory_order_acquire);
+  }
+
+  std::uint64_t recovery_ticket() {
+    return startup_recovery_ticket.load(std::memory_order_acquire);
+  }
+
+  bool outputs_retired(const std::vector<std::string> &names) {
+    const auto configuration = query_configuration();
+    if (!configuration || !configuration->contains("outputs")) return false;
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    for (const auto &name : names) {
+      if (std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+            return entry.second == name;
+          })) {
+        continue;  // a client's again
+      }
+      if (const auto *output = find_output(*configuration, name); output && connected(*output) && enabled(*output)) return false;
+    }
+    return true;
+  }
+
+  bool retire_released_outputs(const std::vector<std::string> &names) {
+    auto target_mutation = display_target::leases().begin_mutation();
+    if (!target_mutation || process_shutdown_preserve_requested()) return false;
+    auto &manager = state();
+    {
+      std::lock_guard lock {manager.mutex};
+      const auto configuration = query_configuration();
+      if (!configuration || !configuration->contains("outputs")) return false;
+      const auto capture_outputs = capture_output_names();
+      for (const auto &name : names) {
+        if (!is_managed_output(name)) continue;
+        if (std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+              return entry.second == name;
+            })) {
+          continue;  // a client's again: not Frametop's to disconnect
+        }
+        const auto *output = find_output(*configuration, name);
+        if (!output || !connected(*output)) continue;
+        const bool has_capture_ready_survivor = std::ranges::any_of((*configuration)["outputs"], [&](const json &other) {
+          const auto other_name = other.value("name", std::string {});
+          return other_name != name && connected(other) && enabled(other) &&
+                 std::ranges::find(capture_outputs, other_name) != capture_outputs.end();
+        });
+        if (!has_capture_ready_survivor) {
+          BOOST_LOG(warning) << "Frametop: released output " << name << " is still the only output to capture; kept for now.";
+          return false;
+        }
+        if (!disconnect_managed_output(name)) {
+          BOOST_LOG(error) << "Frametop: couldn't disconnect released output " << name << '.';
+          return false;
+        }
+        BOOST_LOG(info) << "Frametop: disconnected released output " << name << '.';
+      }
+    }
+    return outputs_retired(names);
+  }
+
+  bool wait_cleanup(const std::uint64_t ticket, const std::chrono::milliseconds timeout) {
+    return !ticket || state().restore_dispatcher.wait_settled(ticket, timeout);
   }
 
   void shutdown_restore_worker(bool drain) {
@@ -3344,8 +3491,17 @@ namespace platf::linux_private_display {
     return query_configuration();
   }
 
+  std::optional<nlohmann::json> kscreen_configuration(std::chrono::steady_clock::time_point deadline) {
+    return query_configuration(deadline);
+  }
+
   std::string kscreen_apply(const std::vector<std::string> &arguments) {
+    // A shutdown that preserves the displays fences mutations and reports them done: Frametop's
+    // desk layout must not count that as written (its record stays for the next process).
+    constexpr auto fenced = "the host is shutting down and keeps its displays as they are";
+    if (process_shutdown_preserve_requested()) return fenced;
     const auto result = run_doctor(arguments, true);
+    if (process_shutdown_preserve_requested()) return fenced;
     if (result.success) return {};
     return result.stderr_text.empty() ? std::string {"kscreen-doctor failed"} : result.stderr_text;
   }

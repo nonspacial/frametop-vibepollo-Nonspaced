@@ -4,6 +4,8 @@
  */
 #include "frametop_monitors_kscreen.h"
 
+#include "frametop_kwin_windows.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -91,10 +93,8 @@ namespace platf::frametop_monitors_kscreen {
       const auto name = output.value("name", std::string {});
       if (!word(name)) continue;
       const bool on = output.value("enabled", false);
-      if (is_virtual && is_virtual(name)) {
-        out.other_outputs += on ? 1 : 0;
-        continue;
-      }
+      const bool virtual_output = is_virtual && is_virtual(name);
+      if (virtual_output) out.other_outputs += on ? 1 : 0;
       monitor_t monitor;
       monitor.id = name;
       monitor.name = name;
@@ -121,7 +121,9 @@ namespace platf::frametop_monitors_kscreen {
         if (scale > 0 && scale < 100) monitor.scale = scale;
         monitor.scales = {1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0};  // KDE takes any scale
       }
-      out.monitors.push_back(std::move(monitor));
+      // A virtual output isn't one of the monitors; Frametop's VR layout places it (its place,
+      // mode and scale give its logical size).
+      (virtual_output ? out.virtual_outputs : out.monitors).push_back(std::move(monitor));
     }
     return out;
   }
@@ -170,16 +172,71 @@ namespace platf::frametop_monitors_kscreen {
     return on;
   }
 
-  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual):
+  platform_t::platform_t(std::unique_ptr<link_t> link, std::function<bool(const std::string &)> is_virtual,
+                         std::unique_ptr<windows_link_t> windows, std::string owner):
       link_ {std::move(link)},
-      is_virtual_ {std::move(is_virtual)} {}
+      windows_ {std::move(windows)},
+      is_virtual_ {std::move(is_virtual)},
+      owner_ {std::move(owner)} {}
+
+  std::optional<std::vector<frametop_monitors::window_t>> platform_t::windows() {
+    if (!windows_) return std::nullopt;
+    const auto answer = windows_->run({"list"});
+    if (!answer || !frametop_kwin_windows::script_answer(*answer)) return std::nullopt;
+    return frametop_kwin_windows::windows_from_json(*answer);
+  }
+
+  frametop_monitors::windows_moved_t platform_t::move_windows(const std::vector<frametop_monitors::window_move_t> &moves) {
+    frametop_monitors::windows_moved_t done;
+    if (!windows_) {
+      done.error = "KWin's windows can't be reached here";
+      return done;
+    }
+    std::vector<std::string> arguments {"move"};
+    const auto send = [&] {
+      if (arguments.size() == 1) return;
+      const auto answer = windows_->run(arguments);
+      arguments.resize(1);
+      if (!answer || !frametop_kwin_windows::script_answer(*answer)) {
+        done.error = "KWin's script didn't answer";
+        return;
+      }
+      for (const auto &id : (*answer)["moved"]) done.moved.push_back(id.get<std::string>());
+      for (const auto &id : (*answer)["skipped"]) done.skipped.push_back(id.get<std::string>());
+    };
+    for (const auto &m : moves) {
+      auto argument = frametop_kwin_windows::move_argument(m);
+      if (argument.empty()) {
+        done.skipped.push_back(m.from.id);  // not a move the script can be given
+        continue;
+      }
+      arguments.push_back(std::move(argument));
+      if (arguments.size() - 1 == frametop_kwin_windows::max_moves) send();
+    }
+    send();
+    return done;
+  }
 
   std::string platform_t::backend() const {
     return "kscreen";
   }
 
+  bool platform_t::keeps_desk_layout() const {
+    return true;
+  }
+
+  std::string platform_t::session_owner() const {
+    return owner_;
+  }
+
   std::optional<inventory_t> platform_t::inventory() {
     const auto configuration = link_->query();
+    if (!configuration) return std::nullopt;
+    return parse_outputs(*configuration, is_virtual_);
+  }
+
+  std::optional<inventory_t> platform_t::inventory_until(std::chrono::steady_clock::time_point deadline) {
+    const auto configuration = link_->query_until(deadline);
     if (!configuration) return std::nullopt;
     return parse_outputs(*configuration, is_virtual_);
   }

@@ -49,6 +49,8 @@ extern "C" {
 #include "frametop_hostin.h"
 #include "frametop_hostin_policy.h"
 #include "frametop_mic.h"
+#include "frametop_client_heard.h"
+#include "frametop_monitors_service.h"
 #include "globals.h"
 #include "hardware_metrics_session.h"
 #include "host_stats.h"
@@ -675,6 +677,12 @@ namespace stream {
     bool input_only {};
     bool audio_disabled {};
     std::atomic_bool client_disconnected {false};
+    // Frametop: how it ended. No answer to pings: lost. Ended by the host: clean. Anything else
+    // (an ENet disconnect, which ENet's own timeout looks like too) is unexplained.
+    std::atomic_bool transport_lost {false};
+    std::atomic_bool ended_by_host {false};
+    // When its client was last heard from: its last control packet (frametop_client_heard.h).
+    frametop_monitors::client_heard_t client_heard;
 
     safe::mail_t mail;
 
@@ -1213,7 +1221,14 @@ namespace stream {
         return;
       }
 
-      session->pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+      const auto event_at = std::chrono::steady_clock::now();
+      session->pingTimeout = event_at + config::stream.ping_timeout;
+      // Frametop's grace counts from the client's last packet: ENet's own disconnect, seconds later, isn't it.
+      session->client_heard.event(event.type == ENET_EVENT_TYPE_RECEIVE ? frametop_monitors::control_event_e::received :
+                                  event.type == ENET_EVENT_TYPE_CONNECT ? frametop_monitors::control_event_e::connected :
+                                  event.type == ENET_EVENT_TYPE_DISCONNECT ? frametop_monitors::control_event_e::disconnected :
+                                                                             frametop_monitors::control_event_e::none,
+                                  event_at);
 
       switch (event.type) {
         case ENET_EVENT_TYPE_RECEIVE:
@@ -2204,6 +2219,7 @@ namespace stream {
               }
             }
             session->client_disconnected.store(true, std::memory_order_release);
+            session->transport_lost.store(true, std::memory_order_release);
             session::stop(*session);
           }
 
@@ -4075,6 +4091,10 @@ namespace stream {
       return session.remote_role == role && (!generation || session.remote_role_generation == *generation);
     }
 
+    void mark_ended_by_host(session_t &session) {
+      session.ended_by_host.store(true, std::memory_order_release);
+    }
+
     void mark_client_disconnected(session_t &session) {
       session.client_disconnected.store(true, std::memory_order_release);
     }
@@ -4192,7 +4212,9 @@ namespace stream {
         if (remote_session::disconnect_monitor_after_stream(
               config::video.remote_monitor_disconnect_on_stream_end,
               config::video.remote_monitor_disconnect_on_client_disconnect,
-              client_disconnected)) {
+              client_disconnected,
+              // A Remote Monitor holds the plan only as Frametop's on KDE: its session ends it.
+              session.frametop_monitors_hold != nullptr)) {
           const auto reason = client_disconnected ? "Remote Monitor client disconnected" : "Remote Monitor stream ended";
           if (remote_session::release_monitor(session.device_uuid, session.remote_role_generation, reason)) {
             nvhttp::notify_remote_monitor_released(session.device_uuid, session.remote_role_generation);
@@ -4276,6 +4298,18 @@ namespace stream {
       }
 
       session.display_power_guard.reset();
+      if (session.frametop_monitors_hold) {
+        // An end the host made puts the desk layout back at once if it's Frametop's last
+        // stream; a lost or unexplained one waits the grace for a resume, counted from its client's
+        // last control packet (client_heard: never ENet's disconnect event, which comes seconds
+        // later), so noticing it's gone and this teardown come out of the grace, not on top of it.
+        using end_e = frametop_monitors::manager_t::end_e;
+        frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ? end_e::lost :
+                                                session.ended_by_host.load(std::memory_order_acquire) ? end_e::clean :
+                                                                                                         end_e::ambiguous,
+                                                session.client_heard.last(),
+                                                session.frametop_monitors_hold);
+      }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;
 
@@ -4351,6 +4385,7 @@ namespace stream {
       }
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+      session.client_heard.start(std::chrono::steady_clock::now());
 
       if (!session.audio_disabled) {
         session.audioThread = std::thread {audioThread, &session};

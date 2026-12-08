@@ -166,6 +166,22 @@ machine-host restores, and joins the owned worker before platform teardown.
 Standalone shutdown drains its final restore. Validate real topology and Web UI
 responsiveness across suspend/resume before calling an installed fix complete.
 
+The broker's `kwin-windows` request lets the authenticated service UID list
+every managed normal window, dialog and utility on the bound KDE desktop (its
+output and geometry, no titles) and move any of them, whether or not Frametop
+is streaming: the broker has no view of the host's state, as with
+`display-apply`. The host only moves windows when a Frametop session's desk
+layout comes back, each one still where KWin left it. A move is one checked
+word per window (id, connector names, integers; at most 32 per request), and
+the worker's KWin script receives it as JSON data, never as code.
+
+Frametop's desk-layout record (`frametop_monitors.json`: the desk layout, the
+"VR layout in force" flag, and the monitors its plan changed) is bound to the
+session's UID and role, as the private display's snapshot is. A host bound to
+another session never writes it: it keeps the record, as it was, for its owner,
+whose next host puts it back. A record from a build before owners were recorded
+is taken by the first session that loads it.
+
 The privileged virtual-display helpers and units use fixed root-owned `/usr`
 paths. `vibeshine-drm-setup.service` rebuilds the installed module when its
 source fingerprint changes, but cannot replace a module already used by the
