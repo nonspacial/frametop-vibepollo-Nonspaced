@@ -71,10 +71,10 @@ namespace frametop_monitors {
     const auto there = on.find(now.output);
     if (now.id != placed.id || on.contains(placed.output) || there == on.end()) return false;
     if (placed.fitted() || now.fitted()) return false;
-    const auto near = [](int p, int q) {
+    const auto within_a_pixel = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
-    if (!near(now.width, placed.width) || !near(now.height, placed.height)) return false;
+    if (!within_a_pixel(now.width, placed.width) || !within_a_pixel(now.height, placed.height)) return false;
     // Where KWin's offscreen check puts one coordinate (`area` 0: the output's size isn't known).
     const auto kept_in = [](int p, int size, int area) {
       if (area <= 0) return p;
@@ -82,8 +82,8 @@ namespace frametop_monitors {
       if (p + size < 0) return std::min(size, area / 4) - size;
       return p;
     };
-    return near(now.x, kept_in(placed.x, placed.width, there->second.width)) &&
-           near(now.y, kept_in(placed.y, placed.height, there->second.height));
+    return within_a_pixel(now.x, kept_in(placed.x, placed.width, there->second.width)) &&
+           within_a_pixel(now.y, kept_in(placed.y, placed.height, there->second.height));
   }
 
   /// Whether two places are the same window in the same place: the same output, each part of its
@@ -91,12 +91,12 @@ namespace frametop_monitors {
   /// still its user's), and the geometry within a logical pixel each way (KWin's geometry is
   /// fractional at fractional scales).
   inline bool same_place(const window_t &a, const window_t &b) {
-    const auto near = [](int p, int q) {
+    const auto within_a_pixel = [](int p, int q) {
       return std::abs(p - q) <= 1;
     };
     return a.id == b.id && a.output == b.output && a.full_screen == b.full_screen && a.maximize == b.maximize &&
-           a.tiled == b.tiled && near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) &&
-           near(a.height, b.height);
+           a.tiled == b.tiled && within_a_pixel(a.x, b.x) && within_a_pixel(a.y, b.y) && within_a_pixel(a.width, b.width) &&
+           within_a_pixel(a.height, b.height);
   }
 
   /// One window back home: moved to `to` only if it's still at `from` when it's moved.
