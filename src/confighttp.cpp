@@ -6496,11 +6496,17 @@ namespace confighttp {
     // others (a 5 s list, a window pull) mustn't wait behind it.
     thread_pool_util::ThreadPool frametop_windows_pool;
     frametop_windows_pool.start(1);
-    // Frametop's VR layout: its write waits its turn behind a virtual monitor's activation (up to
-    // 10 s, frametop_write_boundary.h), on a worker of its own, so the shared one (monitor plans,
-    // launches) never waits on it.
+    // Frametop's VR layout and monitor plan: their writes wait their turn behind a virtual monitor's
+    // activation (up to 10 s, frametop_write_boundary.h) and hold the manager through a readback (up to
+    // 16 s), on a worker of their own, in the order they came, so the shared one (launches, the rest of
+    // the Web UI) never waits on them.
     thread_pool_util::ThreadPool frametop_layout_pool;
     frametop_layout_pool.start(1);
+    // Frametop's monitors GET: its own worker, so a read (the sizes, a glow) never queues behind a
+    // layout or plan write on the one above, nor parks the shared one; a write under way answers it
+    // from the manager's last state (frametop_monitors::manager_t::state).
+    thread_pool_util::ThreadPool frametop_monitors_read_pool;
+    frametop_monitors_read_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6658,8 +6664,8 @@ namespace confighttp {
     register_api_route("^/api/steam/games$", "GET", getSteamGames);
     register_api_route("^/api/steam/force_sync$", "POST", postSteamForceSync);
     register_api_route("^/api/steam/launch$", "POST", postSteamLaunch);
-    register_blocking_api_route("^/api/frametop/monitors$", "GET", getFrametopMonitors);
-    register_blocking_api_route("^/api/frametop/monitors$", "POST", postFrametopMonitors);
+    register_blocking_api_route("^/api/frametop/monitors$", "GET", getFrametopMonitors, &frametop_monitors_read_pool);
+    register_blocking_api_route("^/api/frametop/monitors$", "POST", postFrametopMonitors, &frametop_layout_pool);
     register_blocking_api_route("^/api/frametop/layout$", "POST", postFrametopLayout, &frametop_layout_pool);
 #if defined(__linux__) || defined(_WIN32)
     register_blocking_api_route("^/api/frametop/windows$", "GET", getFrametopWindows, &frametop_windows_pool);
@@ -6758,10 +6764,12 @@ namespace confighttp {
     metadata_route_pool.stop();
     frametop_windows_pool.stop();
     frametop_layout_pool.stop();
+    frametop_monitors_read_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
     frametop_windows_pool.join();
     frametop_layout_pool.join();
+    frametop_monitors_read_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // std::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

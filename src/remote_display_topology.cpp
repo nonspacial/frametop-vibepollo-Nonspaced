@@ -941,8 +941,10 @@ namespace remote_display_topology {
       };
       if (const auto scale = state_it->second.layout_scale) {
         node.scale = scale;
-        node.layout_width = static_cast<int>(std::lround(node.configured_mode.width / *scale));
-        node.layout_height = static_cast<int>(std::lround(node.configured_mode.height / *scale));
+        // Rounded up, as KWin sizes the output and as every other logical size here is
+        // (frametop_vr_topology.h's logical_width): 1920 at 1.7 takes 1130, not 1129.
+        node.layout_width = static_cast<int>(std::ceil(node.configured_mode.width / *scale - 1e-6));
+        node.layout_height = static_cast<int>(std::ceil(node.configured_mode.height / *scale - 1e-6));
       }
       const auto append_right = [&](const std::string &warning) {
         node.x = rightmost;

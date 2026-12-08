@@ -50,8 +50,10 @@ namespace frametop_monitors {
 
     // The desk layout in the store: every entry whole, or nullopt (a record with a hole in it
     // would put back half a desk, or turn off a monitor it doesn't know).
-    std::optional<std::vector<monitor_t>> desk_from_json(const json &value) {
-      if (!value.is_array() || value.empty()) return std::nullopt;
+    // `none`: the record says the desk had no real monitor (read fine at its connect: a desktop of
+    // virtual outputs only), so [] is that desk; without it, [] is no record.
+    std::optional<std::vector<monitor_t>> desk_from_json(const json &value, bool none = false) {
+      if (!value.is_array() || (value.empty() && !none)) return std::nullopt;
       std::vector<monitor_t> desk;
       for (const auto &m : value) {
         auto parsed = desk_entry_from_json(m);
@@ -62,7 +64,7 @@ namespace frametop_monitors {
     }
 
     // What a run left to put back on its desktop, in the store: bound to the desktop's owner.
-    constexpr const char *owned_keys[] {"saved", "set", "pending", "vr_layout", "desk_layout", "desk_unknown"};
+    constexpr const char *owned_keys[] {"saved", "set", "pending", "vr_layout", "desk_layout", "desk_no_real_monitor", "desk_unknown"};
 
     // Whether `record` (owned_keys' fields) has anything to put back.
     bool worth_keeping(const json &record) {
@@ -143,7 +145,7 @@ namespace frametop_monitors {
     }
     // One file, written whole (write_json_atomic): the flag is never on disk without its record. What
     // it puts back is this desktop owner's; other owners' records ride along as they were.
-    json state {{"version", 1}, {"owner", owner_}, {"plan", to_json(plan_)}, {"others_off", others_off_}, {"saved", std::move(saved)}, {"set", to_json(set_)}, {"pending", to_json(pending_)}, {"vr_layout", desk_.has_value()}, {"desk_layout", std::move(desk)}, {"desk_unknown", desk_unknown_}};
+    json state {{"version", 1}, {"owner", owner_}, {"plan", to_json(plan_)}, {"others_off", others_off_}, {"saved", std::move(saved)}, {"set", to_json(set_)}, {"pending", to_json(pending_)}, {"vr_layout", desk_.has_value()}, {"desk_layout", std::move(desk)}, {"desk_no_real_monitor", desk_ && desk_->empty()}, {"desk_unknown", desk_unknown_}};
     if (!foreign_.empty()) state["others"] = foreign_;
     return store_.save(state);
   }
@@ -223,7 +225,8 @@ namespace frametop_monitors {
         log(std::string {"part of the saved state isn't readable: "} + e.what());
       }
       if (state->contains("vr_layout") && (*state)["vr_layout"] == true) {
-        desk_ = desk_from_json(state->contains("desk_layout") ? (*state)["desk_layout"] : json {});
+        desk_ = desk_from_json(state->contains("desk_layout") ? (*state)["desk_layout"] : json {},
+                               state->value("desk_no_real_monitor", false) == true);
         if (!desk_) {
           // As an unreadable store: the monitors may be in the VR layout, so the next session
           // records nothing; only what the plan changed goes back.
@@ -505,8 +508,12 @@ namespace frametop_monitors {
     }
     exit_requested_ = true;  // Frametop said it's going: its last stream's end needs no grace
     if (holders_ > 0 || !schedule_) return true;
-    log("Frametop disconnected: the desk layout comes back now");
-    restore_later_locked(++generation_, std::chrono::milliseconds {0});
+    // Not at once: an ft-stream that says this on every exit, a restart's too, relaunches within a few
+    // seconds, and hold() then carries the session on (its generation), its monitor kept.
+    log("Frametop disconnected: the desk layout comes back in " +
+        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(relaunch_window).count()) +
+        " ms unless a stream comes back first");
+    restore_later_locked(++generation_, std::min(grace_, relaunch_window));
     return true;
   }
 
@@ -550,8 +557,9 @@ namespace frametop_monitors {
     if (holders_ == 0) {
       if (set_.empty() && !live_) return;
       // A Frametop session ends at once when its last stream was ended on purpose (by the host,
-      // or after Frametop said it's going); a lost or unexplained end (or a launch that never
-      // streamed) waits the grace for a resume.
+      // or after Frametop said it's going), once relaunch_window has passed with no stream back (a
+      // restart's relaunch); a lost or unexplained end (or a launch that never streamed) waits the
+      // grace for a resume.
       const bool at_once = live_ && (last_end_ == end_e::clean || (exit_requested_ && last_end_ != end_e::lost));
       // The grace counts from when its client was last heard from (spec story 21: the desk layout back
       // within it of the Frame vanishing): telling it was gone and the teardown come out of it.
@@ -564,12 +572,14 @@ namespace frametop_monitors {
                                                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - *last_activity_).count()) +
                                                 " ms ago)" :
                                               std::string {};
+      if (at_once) wait = std::min(grace_, relaunch_window);  // (its client's last packet aside: it went on purpose)
       log(std::string {"the last Frametop stream ended"} + heard_ago + ": " + (desk_ ? "the desk layout comes" : "the monitors go") + " back " +
-          (at_once ? std::string {"now"} : "in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()) + " ms" +
+          (at_once ? "in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()) + " ms unless a stream comes back first" :
+                     "in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()) + " ms" +
                                                (last_activity_ ? " (" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(grace_).count()) +
                                                                    " s from its client's last word)" :
                                                                  std::string {})));
-      restore_later_locked(generation, at_once ? std::chrono::milliseconds {0} : wait);
+      restore_later_locked(generation, wait);
     } else if (!set_.empty()) {
       schedule_(recheck_after, [this, generation] {
         // Inside the desktop's write boundary, before the lock: never in the middle of a composition.
@@ -731,9 +741,17 @@ namespace frametop_monitors {
 
   bool manager_t::record_desk_locked() {
     const auto now = platform_.inventory();
-    if (!now || now->monitors.empty()) {
+    if (!now) {
       log("couldn't read the monitors at Frametop's connect");
       return false;
+    }
+    if (now->monitors.empty() && !desk_) {
+      // Read fine, with no real monitor (only virtual outputs): a desk with none, recorded as that
+      // (the flag set, nothing to put back), so the session goes on and a virtual output anchors the
+      // VR layout (frametop_vr_topology.h). Only an unreadable desktop waits for a retry.
+      desk_.emplace();
+      log("recorded the desk layout (no real monitor: only virtual outputs)");
+      return true;
     }
     std::vector<monitor_t> recorded;
     for (const auto &m : now->monitors) {
@@ -751,6 +769,7 @@ namespace frametop_monitors {
   }
 
   bool manager_t::write_desk_locked(desk_write_e how) {
+    const writing_t writing {*this};
     const auto deadline = clock_() + settle_time;
     const auto now = platform_.inventory_until(deadline);
     if (!now) {
@@ -866,6 +885,7 @@ namespace frametop_monitors {
   }
 
   bool manager_t::apply_locked() {
+    const writing_t writing {*this};
     // A size refused: once more, without it, which puts that monitor back from wherever the
     // desktop left it (Hyprland falls back to another of its modes).
     apply_failed_ = false;
@@ -1010,6 +1030,7 @@ namespace frametop_monitors {
   }
 
   bool manager_t::restore_all_locked() {
+    const writing_t writing {*this};
     if (set_.empty() && pending_.empty()) {
       saved_.clear();
       save_locked();
@@ -1083,6 +1104,7 @@ namespace frametop_monitors {
   }
 
   bool manager_t::restore_locked(const inventory_t &before, std::chrono::steady_clock::time_point deadline) {
+    const writing_t writing {*this};
     // Every output back as it was before the write: the whole topology, not only what it sent, with
     // each one's whole place (scale, rotation, priority: which one is primary), not only where.
     const auto now = platform_.inventory_until(deadline);
@@ -1184,6 +1206,7 @@ namespace frametop_monitors {
 
   bool manager_t::write_vr_locked(std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (!vr_ || !vr_in_force_locked()) return true;
+    const writing_t writing {*this};
     // One budget for the write, its check and its rollback (vr_write_budget, or the caller's for all its
     // writes): the check gets settle_time of it at most, the rollback the rest.
     const auto started = clock_();
@@ -1319,12 +1342,26 @@ namespace frametop_monitors {
   }
 
   std::optional<vr_layout_t> manager_t::vr_layout_in_force() const {
-    std::lock_guard lock {mutex_};
-    if (!vr_ || !vr_in_force_locked()) return std::nullopt;
+    // KScreen's query (seconds when it's slow) goes without the manager's lock, so a stream's hold or
+    // end, or the state, never waits on a composition's read. A write that ends between the read and
+    // the lock makes it read again (twice at most, then under the lock as it is).
+    std::optional<inventory_t> now;
+    std::unique_lock lock {mutex_};
+    for (int tries = 0;; ++tries) {
+      if (!vr_ || !vr_in_force_locked()) return std::nullopt;
+      if (tries == 2) {
+        now = platform_.inventory();
+        break;
+      }
+      const auto writes = writes_done_.load(std::memory_order_acquire);
+      lock.unlock();
+      now = platform_.inventory();
+      lock.lock();
+      if (writes == writes_done_.load(std::memory_order_acquire) && writing_.load(std::memory_order_acquire) == 0) break;
+    }
     // The same whole topology a write makes, from the desktop as it is now, in KDE's live
     // coordinates: every active real output placed (the layout's, or where it is), the ones off
     // left out, the virtual monitors at theirs (one being made, by its client's name).
-    const auto now = platform_.inventory();
     const auto topology = now ? vr_topology_locked(*now) : std::nullopt;
     if (!topology) return std::nullopt;  // nothing to place it by: as composed
     vr_layout_t out;
@@ -1477,7 +1514,20 @@ namespace frametop_monitors {
   }
 
   json manager_t::state() {
-    std::lock_guard lock {mutex_};
+    // A write under way holds the lock through its readback (8 s, a POST's writes 16 s): the state last
+    // read comes at once then, said to be that, so Frametop's GET (the sizes, a glow, the headset back
+    // on) and the worker it runs on don't wait the write out. Too old a one, or none: it waits.
+    std::unique_lock lock {mutex_, std::defer_lock};
+    while (!lock.try_lock_for(std::chrono::milliseconds {20})) {
+      if (writing_.load(std::memory_order_acquire) == 0) continue;
+      std::lock_guard kept {snapshot_mutex_};
+      const auto age = std::chrono::steady_clock::now() - snapshot_at_;
+      if (!snapshot_ || age > snapshot_ttl) continue;
+      auto out = *snapshot_;
+      out["snapshot"] = true;
+      out["snapshot_age_ms"] = std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+      return out;
+    }
     drain_locked();
     load_locked();
     const auto now = platform_.inventory();
@@ -1533,7 +1583,7 @@ namespace frametop_monitors {
         desk.push_back(std::move(entry));
       }
     }
-    return {{"backend", platform_.backend()},
+    json out {{"backend", platform_.backend()},
             {"monitors", std::move(monitors)},
             {"desk", std::move(desk)},
             {"virtual_outputs", std::move(virtual_outputs)},
@@ -1548,5 +1598,9 @@ namespace frametop_monitors {
             {"applies", holders_ > 0 || !set_.empty()},
             {"grace_seconds", std::chrono::duration_cast<std::chrono::seconds>(grace_).count()},
             {"error", now ? last_error_ : std::string {"couldn't read the monitors"}}};
+    std::lock_guard kept {snapshot_mutex_};
+    snapshot_ = out;
+    snapshot_at_ = std::chrono::steady_clock::now();
+    return out;
   }
 }  // namespace frametop_monitors

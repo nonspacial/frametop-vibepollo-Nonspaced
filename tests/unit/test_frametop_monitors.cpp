@@ -10,6 +10,7 @@
 #include <functional>
 #include <climits>
 #include <tuple>
+#include <atomic>
 #include <future>
 #include <set>
 #include <thread>
@@ -312,6 +313,19 @@ namespace {
       auto now = std::move(pending);
       pending.clear();
       for (auto &[after, run] : now) run();
+    }
+
+    // Those due within `within` from now, as the clock would run them; the rest keep waiting.
+    void run_within(std::chrono::milliseconds within) {
+      auto now = std::move(pending);
+      pending.clear();
+      for (auto &[after, run] : now) {
+        if (after <= within) {
+          run();
+        } else {
+          pending.emplace_back(after, std::move(run));
+        }
+      }
     }
   };
 
@@ -1578,7 +1592,7 @@ TEST_F(FrametopDeskLayout, ACleanDisconnectRestoresAtOnce) {
   other.reset();
   manager.let_go();  // the last one's
   ASSERT_FALSE(timers.pending.empty());
-  EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0}) << "no grace";
+  EXPECT_EQ(timers.pending.back().first, manager_t::relaunch_window) << "no grace: only a relaunch's window";
   timers.run_all();
   EXPECT_TRUE(desk_is_back());
   EXPECT_EQ(releases, 1);
@@ -1598,7 +1612,7 @@ TEST_F(FrametopDeskLayout, ACleanEndOfTheLastStreamRestoresAtOnce) {
   manager.stream_ends(manager_t::end_e::clean);  // the host ended the display's stream too
   display.reset();
   ASSERT_EQ(timers.pending.size(), 1u);
-  EXPECT_EQ(timers.pending[0].first, std::chrono::milliseconds {0});
+  EXPECT_EQ(timers.pending[0].first, manager_t::relaunch_window);
   timers.run_all();
   EXPECT_TRUE(desk_is_back());
 }
@@ -1640,7 +1654,7 @@ TEST_F(FrametopDeskLayout, AnUnexplainedEndAfterFrametopSaidItsGoingIsAtOnce) {
   manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, other);
   other.reset();
   ASSERT_FALSE(timers.pending.empty());
-  EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0});
+  EXPECT_EQ(timers.pending.back().first, manager_t::relaunch_window);
   manager.stream_ends(manager_t::end_e::lost);  // but a lost one still waits
   timers.pending.clear();
   lease = manager.hold(nullptr, "frametop-pc-2");
@@ -1713,7 +1727,7 @@ TEST_F(FrametopDeskLayout, ARealMonitorsPanelStoppedOnPurposeRestoresAtOnceAndAK
     display.reset();
     if (after) EXPECT_TRUE(manager.let_go("frametop-pc-1")) << "its goodbye, after its teardown";
     ASSERT_FALSE(timers.pending.empty());
-    EXPECT_EQ(timers.pending.back().first, std::chrono::milliseconds {0}) << (after ? "after" : "during") << ": at once";
+    EXPECT_EQ(timers.pending.back().first, manager_t::relaunch_window) << (after ? "after" : "during") << ": at once, but for a relaunch's window";
     timers.run_all();
     EXPECT_TRUE(desk_is_back());
   }
@@ -3997,4 +4011,179 @@ TEST_F(FrametopDeskLayout, ARestoreStartsFifteenSecondsAfterTheLastPacketNotTheD
   EXPECT_EQ(timers.pending[0].first, std::chrono::milliseconds {15000 - 6500 - 1200});
   timers.run_all();
   EXPECT_TRUE(desk_is_back());
+}
+
+// --- A stream started over, and the PC's state while a write is under way (council round 4) ---
+
+TEST_F(FrametopDeskLayout, TheOnlyVirtualMonitorsStreamStartedOverKeepsTheSession) {
+  // Frametop's only stream, a virtual monitor's, starts over (a resize, a reroute to a direct address):
+  // ft-stream says no "Disconnect Monitor" then, so its end waits the grace, and the launch a second later
+  // carries the session on: no desk restore, its monitor kept for it to reclaim.
+  auto manager = make();
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  virtual_monitor("Virtual-1");
+  vr_layout();
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, lease);
+  lease.reset();
+  timers.run_within(std::chrono::seconds {1});  // the restart takes a second
+  lease = manager.hold(nullptr, "frametop-pc-2");
+  ASSERT_TRUE(lease);
+  timers.run_all();
+  EXPECT_EQ(releases, 0) << "nothing released";
+  EXPECT_EQ(virtual_monitors, (std::vector<std::string> {"Virtual-1"}));
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(manager.session_owns_virtual_monitors());
+  EXPECT_TRUE(flag_on_disk());
+}
+
+TEST_F(FrametopDeskLayout, AnOlderFramesDisconnectOnARestartWaitsForItsRelaunch) {
+  // An ft-stream from before said "Disconnect Monitor" on every exit, a restart's too: the session's end
+  // waits a short relaunch window before it puts anything back, so the same client's launch a second
+  // later carries the session on, its monitor kept. With no launch, the desk comes back after it.
+  auto manager = make();
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  virtual_monitor("Virtual-1");
+  vr_layout();
+  EXPECT_TRUE(manager.let_go("frametop-pc-2"));
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, lease);
+  lease.reset();
+  timers.run_within(std::chrono::seconds {1});
+  EXPECT_FALSE(desk_is_back()) << "not at once";
+  EXPECT_EQ(releases, 0);
+  lease = manager.hold(nullptr, "frametop-pc-2");  // its relaunch
+  ASSERT_TRUE(lease);
+  timers.run_all();
+  EXPECT_EQ(releases, 0) << "the session carried on";
+  EXPECT_EQ(virtual_monitors, (std::vector<std::string> {"Virtual-1"}));
+  EXPECT_FALSE(desk_is_back());
+  EXPECT_TRUE(manager.let_go("frametop-pc-2"));  // its goodbye after its teardown, no launch after
+  manager.stream_ends(manager_t::end_e::ambiguous, std::nullopt, lease);
+  lease.reset();
+  ASSERT_FALSE(timers.pending.empty());
+  EXPECT_LE(timers.pending.back().first, std::chrono::seconds {5}) << "well inside the grace";
+  timers.run_all();
+  EXPECT_TRUE(desk_is_back());
+  EXPECT_TRUE(virtual_monitors.empty());
+}
+
+TEST_F(FrametopVrLayout, AGetDuringASlowWriteAnswersAtOnce) {
+  // A VR write holds the manager through its readback (KScreen slow after an output goes off: seconds).
+  // Frametop's GET meanwhile (a glow, the headset back on) gets the state as it was last read, at once,
+  // instead of waiting out the write; once the write is done it's read afresh.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  const auto before = manager.state();  // Frametop's GET for the sizes, before its POST
+  std::promise<void> reading, go;
+  auto gate = go.get_future().share();
+  std::atomic<bool> first {true};
+  platform.each_read = [&] {
+    if (!first.exchange(false)) return;
+    reading.set_value();
+    gate.wait();  // the write's read, in KScreen's hands
+  };
+  std::thread post([&] {
+    (void) manager.set_vr_layout(layout());
+  });
+  reading.get_future().wait();
+  auto get = std::async(std::launch::async, [&] {
+    return manager.state();
+  });
+  const bool prompt = get.wait_for(std::chrono::seconds {2}) == std::future_status::ready;
+  go.set_value();
+  post.join();
+  const auto during = get.get();
+  platform.each_read = nullptr;
+  EXPECT_TRUE(prompt) << "the GET waited for the write";
+  EXPECT_EQ(during["monitors"], before["monitors"]) << "as last read";
+  EXPECT_EQ(during.value("snapshot", false), true) << "and says so";
+  EXPECT_EQ(manager.state().value("snapshot", false), false) << "after the write: read afresh";
+}
+
+TEST_F(FrametopVrLayout, TheCompositionReadsTheMonitorsWithoutTheManagersLock) {
+  // A Remote Monitor's composition asks for the VR layout in force each time; KScreen's query (seconds
+  // when it's slow) goes without the manager's lock, so a stream's hold or state doesn't wait behind it.
+  auto manager = make();
+  ASSERT_EQ(manager.set_plan(controlled()), "");
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  ASSERT_EQ(manager.set_vr_layout(layout()), "");
+  std::future<bool> other;
+  bool unlocked = false;
+  platform.each_read = [&] {
+    if (other.valid()) return;
+    other = std::async(std::launch::async, [&] {
+      return manager.session_owns_virtual_monitors();
+    });
+    unlocked = other.wait_for(std::chrono::seconds {1}) == std::future_status::ready;
+  };
+  const auto composed = manager.vr_layout_in_force();
+  platform.each_read = nullptr;
+  if (other.valid()) other.wait();
+  ASSERT_TRUE(composed);
+  EXPECT_TRUE(unlocked) << "KScreen's query held the manager's lock";
+  EXPECT_EQ(composed->virtual_monitors.count("frametop-pc-2"), 1u);
+}
+
+// --- A KDE desktop with no real monitor (council round 4, K2) ---
+
+TEST_F(FrametopVrLayout, ADeskWithNoRealMonitorIsRecordedAndKeptThroughARestart) {
+  // A PC read fine whose desktop has only virtual outputs: its desk is recorded as one with no real
+  // monitor (not refused as unreadable), the flag set; a restart keeps it as that, not as unknown.
+  platform.now.monitors.clear();
+  {
+    auto manager = make();
+    std::string refused;
+    auto lease = manager.hold(&refused, "frametop-pc-2");
+    ASSERT_TRUE(lease) << refused;
+    EXPECT_TRUE(flag_on_disk());
+    EXPECT_EQ((*store.state)["desk_layout"], json::array()) << "recorded: no real monitor";
+    EXPECT_EQ((*store.state)["desk_no_real_monitor"], true) << "said so: [] alone is no record (AFlagWithoutARecordPutsNothingHalfBack)";
+    EXPECT_EQ(manager.state()["desk"], json::array());
+    new std::shared_ptr<void>(std::move(lease));  // the run dies with it held
+  }
+  auto manager = make();
+  manager.start();
+  EXPECT_EQ((*store.state).value("desk_unknown", true), false) << "a desk with no real monitor, not an unreadable one";
+  EXPECT_FALSE(flag_on_disk()) << "put back (nothing to write) and let go";
+  std::string refused;
+  auto lease = manager.hold(&refused, "frametop-pc-2");
+  EXPECT_TRUE(lease) << refused;
+}
+
+TEST_F(FrametopVrLayout, ADeskThatCantBeReadIsStillRefusedForARetry) {
+  platform.now.monitors.clear();
+  platform.readable = false;
+  auto manager = make();
+  std::string refused;
+  EXPECT_FALSE(manager.hold(&refused, "frametop-pc-2"));
+  EXPECT_FALSE(refused.empty());
+  EXPECT_FALSE(flag_on_disk());
+}
+
+TEST_F(FrametopVrLayout, WithNoRealMonitorAVirtualOutputAnchorsTheLayout) {
+  // Only virtual outputs: the layout's frame hangs off a virtual monitor it places, whatever the switch.
+  platform.now.monitors.clear();
+  auto second = monitor("Virtual-2", true);
+  second.place = {{"x", 0}, {"y", 0}};
+  platform.now.virtual_outputs[0].place = {{"x", 2560}, {"y", 0}};
+  platform.now.virtual_outputs.push_back(second);
+  client_outputs["u3"] = "Virtual-2";
+  auto manager = make();
+  auto lease = manager.hold(nullptr, "frametop-pc-2");
+  ASSERT_TRUE(lease);
+  for (const bool on : {true, false}) {
+    vr_layout_t l;
+    l.real_monitors = on;
+    l.virtual_monitors["frametop-pc-2"] = {0, 0};  // Virtual-1 left, Virtual-2 right of it
+    l.virtual_monitors["frametop-pc-3"] = {2560, 0};
+    l.clients["frametop-pc-2"] = "u2";
+    l.clients["frametop-pc-3"] = "u3";
+    ASSERT_EQ(manager.set_vr_layout(l), "") << "switch " << on;
+    EXPECT_EQ(at("Virtual-2")["x"].get<int>() - at("Virtual-1")["x"].get<int>(), 2560) << "switch " << on;
+    EXPECT_EQ(at("Virtual-2")["y"], at("Virtual-1")["y"]);
+    EXPECT_TRUE(manager.vr_layout_in_force()) << "the composition places them too";
+    // back to the other way round for the next pass
+    platform.get("Virtual-1").place = {{"x", 2560}, {"y", 0}};
+    platform.get("Virtual-2").place = {{"x", 0}, {"y", 0}};
+  }
 }

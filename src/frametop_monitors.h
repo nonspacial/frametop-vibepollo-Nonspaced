@@ -12,7 +12,9 @@
  * On KDE Plasma it also owns the desk layout (GLOSSARY.md). A Frametop session starts with
  * its connect, the first hold while none of its streams lives: every monitor's place, mode,
  * scale and whether it's on are recorded, with a "VR layout in force" flag (desk_ held), and
- * saved before anything changes. A connect that can't do that (the monitors unreadable, the
+ * saved before anything changes (a desktop read fine with no real monitor, only virtual outputs,
+ * records a desk with none, said so in the store so a restart keeps it as that). A connect that
+ * can't do that (the monitors unreadable, the
  * store not taking it, an entry still waiting that can't go back) is refused, with nothing
  * changed; so is any connect while the previous run's layout or the last session's end isn't
  * settled. A monitor with an entry still waiting (one that wasn't there at the end) is never
@@ -20,8 +22,9 @@
  * session's whose it is (platform_t::session_owner, the session's UID and role): another session's
  * run keeps it as it is for its owner and never puts it back on its own desktop.
  *
- * The session ends when its last stream does: at once when it was ended on purpose, a grace
- * later when it was lost (counted from when its client was last heard from, so telling it was lost
+ * The session ends when its last stream does: relaunch_window later when it was ended on purpose
+ * (a stream that starts over relaunches in it and carries the session on), a grace later when it
+ * was lost (counted from when its client was last heard from, so telling it was lost
  * and the teardown come out of it); a stream back within the grace carries the session on. The end has
  * one owner, put_back(), and every other path only asks it (let_go(), a stream's end). In order:
  *   1. release the Remote Monitors Frametop's clients keep, and have the host dispatch its
@@ -193,6 +196,11 @@ namespace frametop_monitors {
     /// After a stream ends while others go on, the monitors are checked again this long after
     /// (Windows can bring its saved layout back when a virtual display goes).
     static constexpr std::chrono::milliseconds recheck_after {std::chrono::seconds {3}};
+    /// A session's end on purpose (Frametop said it's going, or the host ended its last stream) waits
+    /// this long for a stream to come back before put_back() commits: a stream started over (a resize, a
+    /// reroute) by an ft-stream that says "Disconnect Monitor" on every exit, and one the host ended that
+    /// Frametop starts again (2 s, then its launch), carry the session on, their monitors kept.
+    static constexpr std::chrono::milliseconds relaunch_window {std::chrono::seconds {5}};
 
     manager_t(platform_t &platform, store_t &store, schedule_fn schedule, std::chrono::milliseconds grace = default_grace,
               log_fn log = {}, host_t host = {});
@@ -222,7 +230,8 @@ namespace frametop_monitors {
     /// `client`'s "Disconnect Monitor" (its panel let go: a virtual monitor's, or a real monitor's display
     /// panel whose stream Frametop stopped on purpose, which sends it too). True: Frametop is going (no stream of a
     /// client that isn't going itself is left, or no client said), so with no hold left the session ends
-    /// now, else when its last stream does, unless that one is lost; its end releases the virtual
+    /// relaunch_window from now (a launch before then carries it on), else when its last stream does
+    /// (the same window after it), unless that one is lost; its end releases the virtual
     /// monitors (and true too while there's no live session). False: another client's stream goes on,
     /// so only this client goes: the caller releases its monitor as for any client, and the session
     /// carries on. Asks put_back(), never does it.
@@ -318,8 +327,11 @@ namespace frametop_monitors {
     void set_pause(std::function<void(std::chrono::milliseconds)> pause);
 
     /// The monitors as they are, the plan, whether it applies now, and on KDE the desk layout:
-    /// whether a restore of it is pending, at which step and why.
+    /// whether a restore of it is pending, at which step and why. While a write holds the manager
+    /// (a VR write's readback can take 8 to 16 s), the state last read, if it's under snapshot_ttl
+    /// old, comes at once instead, with "snapshot": true; else it waits for the write.
     nlohmann::json state();
+    static constexpr std::chrono::milliseconds snapshot_ttl {std::chrono::minutes {1}};
 
     int holders() const;
 
@@ -446,7 +458,29 @@ namespace frametop_monitors {
     log_fn log_;
     host_t host_;
 
-    mutable std::mutex mutex_;
+    // (timed: state() waits for it in steps, and answers from its snapshot while a write holds it)
+    mutable std::timed_mutex mutex_;
+    // Writes under way that hold mutex_ (a VR or desk write, the plan's, a rollback: each with its
+    // readback): state() answers from its snapshot meanwhile. Each one's end moves writes_done_, so
+    // a composition that read KScreen without the lock knows a write came between.
+    mutable std::atomic<int> writing_ {0};
+    mutable std::atomic<std::uint64_t> writes_done_ {0};
+    struct writing_t {
+      const manager_t &m;
+      explicit writing_t(const manager_t &owner): m {owner} {
+        m.writing_.fetch_add(1, std::memory_order_acq_rel);
+      }
+      ~writing_t() {
+        m.writes_done_.fetch_add(1, std::memory_order_acq_rel);
+        m.writing_.fetch_sub(1, std::memory_order_acq_rel);
+      }
+      writing_t(const writing_t &) = delete;
+      writing_t &operator=(const writing_t &) = delete;
+    };
+    // The last state() read under the lock, and when (the steady clock's, not clock_).
+    mutable std::mutex snapshot_mutex_;
+    std::optional<nlohmann::json> snapshot_;
+    std::chrono::steady_clock::time_point snapshot_at_ {};
     // The ends and let-gos queued for the lock (post_event); taken only alone, or after mutex_.
     mutable std::mutex events_mutex_;
     std::deque<stream_event_t> events_;
