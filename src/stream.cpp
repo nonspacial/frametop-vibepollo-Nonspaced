@@ -49,6 +49,7 @@ extern "C" {
 #include "frametop_hostin.h"
 #include "frametop_hostin_policy.h"
 #include "frametop_mic.h"
+#include "frametop_client_heard.h"
 #include "frametop_monitors_service.h"
 #include "globals.h"
 #include "hardware_metrics_session.h"
@@ -680,6 +681,8 @@ namespace stream {
     // (an ENet disconnect, which ENet's own timeout looks like too) is unexplained.
     std::atomic_bool transport_lost {false};
     std::atomic_bool ended_by_host {false};
+    // When its client was last heard from: its last control packet (frametop_client_heard.h).
+    frametop_monitors::client_heard_t client_heard;
 
     safe::mail_t mail;
 
@@ -1218,7 +1221,14 @@ namespace stream {
         return;
       }
 
-      session->pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+      const auto event_at = std::chrono::steady_clock::now();
+      session->pingTimeout = event_at + config::stream.ping_timeout;
+      // Frametop's grace counts from the client's last packet: ENet's own disconnect, seconds later, isn't it.
+      session->client_heard.event(event.type == ENET_EVENT_TYPE_RECEIVE ? frametop_monitors::control_event_e::received :
+                                  event.type == ENET_EVENT_TYPE_CONNECT ? frametop_monitors::control_event_e::connected :
+                                  event.type == ENET_EVENT_TYPE_DISCONNECT ? frametop_monitors::control_event_e::disconnected :
+                                                                             frametop_monitors::control_event_e::none,
+                                  event_at);
 
       switch (event.type) {
         case ENET_EVENT_TYPE_RECEIVE:
@@ -4290,14 +4300,14 @@ namespace stream {
       session.display_power_guard.reset();
       if (session.frametop_monitors_hold) {
         // An end the host made puts the desk layout back at once if it's Frametop's last
-        // stream; a lost or unexplained one waits the grace for a resume, counted from when its
-        // client was last heard from (each control message moves pingTimeout on by ping_timeout), so
-        // the ping timeout and this teardown come out of the grace, not on top of it.
+        // stream; a lost or unexplained one waits the grace for a resume, counted from its client's
+        // last control packet (client_heard: never ENet's disconnect event, which comes seconds
+        // later), so noticing it's gone and this teardown come out of the grace, not on top of it.
         using end_e = frametop_monitors::manager_t::end_e;
         frametop_monitors::service::stream_ends(session.transport_lost.load(std::memory_order_acquire) ? end_e::lost :
                                                 session.ended_by_host.load(std::memory_order_acquire) ? end_e::clean :
                                                                                                          end_e::ambiguous,
-                                                session.pingTimeout - config::stream.ping_timeout);
+                                                session.client_heard.last());
       }
       session.frametop_monitors_hold.reset();
       BOOST_LOG(info) << "Session ended"sv;
@@ -4374,6 +4384,7 @@ namespace stream {
       }
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+      session.client_heard.start(std::chrono::steady_clock::now());
 
       if (!session.audio_disabled) {
         session.audioThread = std::thread {audioThread, &session};
