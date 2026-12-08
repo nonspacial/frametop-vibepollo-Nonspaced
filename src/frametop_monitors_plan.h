@@ -112,17 +112,23 @@ namespace frametop_monitors {
   /// resolved (resolve_sizes), a scale is asked only of one on that
   /// lists scales (or off: it's tried when it comes on), and a physical monitor stays on. `going_back`: monitors
   /// the plan no longer names that go back as they were saved (on or off).
-  std::string validate(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &going_back = {});
+  /// `virtual_keeps`: a live virtual output keeps the desktop on, so every physical one may go off
+  /// (Frametop's VR layout in force, every real monitor's panel hidden while a virtual monitor streams:
+  /// Frametop #23); else virtual outputs don't count, as each goes with its stream.
+  std::string validate(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &going_back = {}, bool virtual_keeps = false);
+
+  /// Whether `now` has a virtual output on (one that keeps the desktop on where that's allowed).
+  bool virtual_on(const inventory_t &now);
 
   /// If `targets` would leave no physical monitor on, takes out the change that turns the
   /// primary monitor off (else the first one turned off) and names it in *kept_on.
-  void keep_one_on(std::vector<target_t> &targets, const inventory_t &now, std::string *kept_on);
+  void keep_one_on(std::vector<target_t> &targets, const inventory_t &now, std::string *kept_on, bool virtual_keeps = false);
 
   /// The changes that make `now` match the plan. Monitors it names that `saved` has, coming
   /// back on, go back to their saved place and mode. If the plan would leave nothing on, the
   /// primary monitor (else the first) stays on and *kept_on names it.
   std::vector<target_t> plan_targets(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &saved,
-                                     std::string *kept_on = nullptr);
+                                     std::string *kept_on = nullptr, bool virtual_keeps = false);
 
   /// The targets that `after` (the monitors once `targets` were applied) doesn't have: a monitor
   /// asked into a mode that is on in another size. A desktop may take a mode and fall back to

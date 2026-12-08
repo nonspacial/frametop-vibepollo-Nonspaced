@@ -205,7 +205,13 @@ namespace frametop_monitors {
     return plan;
   }
 
-  std::string validate(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &going_back) {
+  bool virtual_on(const inventory_t &now) {
+    return std::any_of(now.virtual_outputs.begin(), now.virtual_outputs.end(), [](const monitor_t &m) {
+      return m.on;
+    });
+  }
+
+  std::string validate(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &going_back, bool virtual_keeps) {
     int on = 0;
     for (const auto &m : now.monitors) {
       const auto wish = plan.find(m.id);
@@ -226,12 +232,12 @@ namespace frametop_monitors {
       }
       if (wish.scale && m->on && m->scales.empty()) return label(*m) + "'s scale can't be set here";
     }
-    if (on == 0) return "Keep one display on: this would turn every display off";
+    if (on == 0 && !(virtual_keeps && virtual_on(now))) return "Keep one display on: this would turn every display off";
     return {};
   }
 
   std::vector<target_t> plan_targets(const plan_t &plan, const inventory_t &now, const std::vector<monitor_t> &saved,
-                                     std::string *kept_on) {
+                                     std::string *kept_on, bool virtual_keeps) {
     std::vector<target_t> targets;
     for (const auto &[id, wish] : plan) {
       const auto *m = find(now.monitors, id);
@@ -248,12 +254,12 @@ namespace frametop_monitors {
         targets.push_back({id, true, wish.mode, m->place, wish.scale});
       }
     }
-    keep_one_on(targets, now, kept_on);
+    keep_one_on(targets, now, kept_on, virtual_keeps);
     return targets;
   }
 
-  void keep_one_on(std::vector<target_t> &targets, const inventory_t &now, std::string *kept_on) {
-    if (on_after(now, targets) > 0) return;
+  void keep_one_on(std::vector<target_t> &targets, const inventory_t &now, std::string *kept_on, bool virtual_keeps) {
+    if (on_after(now, targets) > 0 || (virtual_keeps && virtual_on(now))) return;
     // Never every monitor off: the primary monitor stays (else the first one turned off).
     auto keep = std::find_if(targets.begin(), targets.end(), [&](const target_t &t) {
       const auto *m = find(now.monitors, t.id);

@@ -23,7 +23,15 @@
  *   moved by hand in KDE since stays where it is. Virtual outputs go where it says (placed against
  *   the desk record by Frametop).
  * - The desktop keeps a real monitor on: if the topology would turn every one off, the primary (else
- *   the first one on) stays on where it is (`kept_on`).
+ *   the first one on) stays on where it is (`kept_on`), unless a virtual output stays on and the real
+ *   monitors are off for hidden panels (the switch on, `hidden`: Frametop's #23, every real monitor's
+ *   panel hidden while a virtual monitor streams); with no real monitor's panel at all, one stays on.
+ *   With every real monitor off and the switch off, the desk record ties it (an anchor at its desk place).
+ *   With every real monitor off, a live virtual monitor it places ties the frame while `hidden` names
+ *   any, and while it places a real one that's still off (shown again, the plan turning it on).
+ *   The desk's primary brought back on that way is made the primary in that write (`primary`).
+ * - The primary Frametop names (`primary_named`, with the switch on: a real monitor's id or a virtual
+ *   monitor's client) is the topology's `primary`, made KDE's and checked.
  * - Normalised: the frame goes onto the live desktop with the top left of all the outputs on at 0,0
  *   (`offset`), since KWin refuses an enabled output at a negative place and moves the whole
  *   desktop to keep its top left at 0,0. With the switch off the real monitors may be written then,
@@ -128,6 +136,31 @@ namespace frametop_monitors {
     for (const auto &[id, p] : anchors) {
       if (const auto live = on_at(find_in(in.live.monitors, id))) return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, id};
     }
+    // Every real monitor off (Frametop #23): a virtual monitor it places that's on ties the frame, while
+    // their panels are hidden, and on the way back, when the layout places a real monitor that's still
+    // off (its panel shown again: the plan turns it on next, and the next write places it by it: Sol,
+    // round 2; one the plan has just turned on with no place yet the same).
+    const bool coming_back = std::any_of(in.layout.monitors.begin(), in.layout.monitors.end(), [&](const auto &named) {
+      const auto *m = find_in(in.live.monitors, named.first);
+      return m && !on_at(m);   // (off, or just turned on with no place yet)
+    });
+    if (in.layout.real_monitors && (!in.layout.hidden.empty() || coming_back) && in.output_of) {
+      for (const auto &[client, p] : in.layout.virtual_monitors) {
+        const auto output = in.output_of(client);
+        if (const auto live = output ? on_at(find_in(in.live.virtual_outputs, *output)) : std::nullopt) {
+          return std::pair {vr_point_t {live->x - p.x, live->y - p.y}, *output};
+        }
+      }
+    }
+    // The switch off with every real monitor off (their panels hidden while a virtual one streamed: Frametop
+    // #23, Sol S9): the frame is the desk record's, an anchor of it at its desk place, and the write turns
+    // the real monitors the VR layout turned off back on there (the off-transition, below).
+    if (!in.layout.real_monitors && in.desk) {
+      for (const auto &[id, p] : anchors) {
+        const auto *was = find_in(*in.desk, id);
+        if (const auto desk = was && was->on ? live_place(*was) : std::nullopt) return std::pair {vr_point_t {desk->x - p.x, desk->y - p.y}, id};
+      }
+    }
     // No real monitor it places is on: the layout's top left at the primary's top right.
     const auto primary = std::find_if(in.live.monitors.begin(), in.live.monitors.end(), [](const monitor_t &m) {
       return m.on && m.primary && live_place(m);
@@ -184,6 +217,9 @@ namespace frametop_monitors {
         if (was) {  // the off-transition: back as the desk record has it
           if (const auto p = was->on ? live_place(*was) : std::nullopt) {
             out.outputs[m.id] = {true, *p};
+            // the desk's primary brought back on: the primary again in this write, and checked (KDE handed
+            // it on while it was off, to a virtual output: Frametop #23, Sol S16)
+            if (was->primary && !m.on) out.primary = m.id;
           } else if (m.on) {
             out.outputs[m.id] = {false, {}};
           }
@@ -207,12 +243,15 @@ namespace frametop_monitors {
     for (const auto &m : in.live.virtual_outputs) {
       if (const auto live = named.contains(m.id) ? std::nullopt : on_at(&m)) out.outputs[m.id] = {true, in_frame(*live)};
     }
-    // The desktop's last real monitor stays on where it is.
-    const bool real_on = std::any_of(in.live.monitors.begin(), in.live.monitors.end(), [&](const monitor_t &m) {
-      const auto o = out.outputs.find(m.id);
-      return o != out.outputs.end() && o->second.on;
-    });
-    if (!real_on) {
+    // The desktop's last real monitor stays on where it is, unless (the switch on) a virtual output
+    // stays on and keeps the desktop on (Frametop #23).
+    const auto stays_on = [&](const std::vector<monitor_t> &list) {
+      return std::any_of(list.begin(), list.end(), [&](const monitor_t &m) {
+        const auto o = out.outputs.find(m.id);
+        return o != out.outputs.end() && o->second.on;
+      });
+    };
+    if (!stays_on(in.live.monitors) && !(layout.real_monitors && !layout.hidden.empty() && stays_on(in.live.virtual_outputs))) {
       const auto keep = std::find_if(in.live.monitors.begin(), in.live.monitors.end(), [](const monitor_t &m) {
         return m.on && m.primary && live_place(m);
       });
@@ -224,6 +263,15 @@ namespace frametop_monitors {
         out.outputs[kept->id] = {true, in_frame(*live_place(*kept))};
         out.kept_on = kept->id;
       }
+    }
+    // The primary Frametop names, where it's on in this topology.
+    if (layout.real_monitors && layout.primary_named) {
+      const auto &name = *layout.primary_named;
+      std::string id = name;
+      for (const auto &[output, client] : out.clients) {
+        if (client == name) id = output;
+      }
+      if (const auto o = out.outputs.find(id); o != out.outputs.end() && o->second.on) out.primary = id;
     }
     // Normalised: KWin refuses an enabled output at a negative place (kde_output_management_v2's
     // apply: "Position of enabled output ... is negative"), and moves the whole desktop so its top
@@ -300,7 +348,7 @@ namespace frametop_monitors {
       }
     }
     if (!topology.primary.empty()) {
-      const auto *m = find_in(live.monitors, topology.primary);
+      const auto *m = monitor(topology.primary);
       if (!m || !m->primary) {
         if (why) *why = topology.primary + " isn't the primary monitor";
         return false;

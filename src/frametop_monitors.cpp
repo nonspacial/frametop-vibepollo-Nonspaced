@@ -683,11 +683,15 @@ namespace frametop_monitors {
         std::erase_if(saved_, [&](const monitor_t &x) {
           return x.id == t.id;
         });
-        saved_.push_back(*m);
+        // One a VR write moved or turned off (its panel hidden): as the desk record has it, the user's,
+        // not as the VR layout left it, so letting the plan go never puts it back off (Frametop #23: the
+        // switch-off write brought DP-2 back, and the plan's going-back turned it off again).
+        const auto *desk = desk_ && vr_moved_.contains(t.id) ? find(*desk_, t.id) : nullptr;
+        saved_.push_back(desk ? *desk : *m);
         // Where it was before any change: turning another monitor off may have moved it since
         // (Hyprland's auto places), and back there it would overlap that one.
         if (const auto *was = find(before_, t.id);
-            was && was->on && was->sideways == m->sideways && still_as_set(*m, as_it_is(*was))) {
+            !desk && was && was->on && was->sideways == m->sideways && still_as_set(*m, as_it_is(*was))) {
           saved_.back().place = was->place;
         }
       }
@@ -775,14 +779,15 @@ namespace frametop_monitors {
       return m && plan.contains(t.id) && still_as_set(*m, {t.on, t.mode, t.scale});  // nothing left to change
     });
     std::string kept;
-    for (const auto &t : plan_targets(plan, now, saved_, &kept)) {
+    const bool keeps = virtual_keeps_locked(now);
+    for (const auto &t : plan_targets(plan, now, saved_, &kept, keeps)) {
       if (std::none_of(targets.begin(), targets.end(), [&](const target_t &x) {
             return x.id == t.id;
           })) {
         targets.push_back(t);
       }
     }
-    if (kept.empty()) keep_one_on(targets, now, &kept);  // with the ones going back too
+    if (kept.empty()) keep_one_on(targets, now, &kept, keeps);  // with the ones going back too
     if (kept_on) *kept_on = kept;
     return targets;
   }
@@ -823,7 +828,7 @@ namespace frametop_monitors {
       const auto *was = find(saved_, id);
       if (!whole.contains(id) && was) going_back.push_back(*was);
     }
-    if (error = validate(whole, *now, going_back); !error.empty()) return error;
+    if (error = validate(whole, *now, going_back, virtual_keeps_locked(*now)); !error.empty()) return error;
     plan_ = std::move(*plan);
     others_off_ = others_off;
     save_locked();
@@ -834,6 +839,12 @@ namespace frametop_monitors {
 
   bool manager_t::vr_in_force_locked() const {
     return platform_.keeps_desk_layout() && desk_.has_value() && live_ && !ending_;
+  }
+
+  bool manager_t::virtual_keeps_locked(const inventory_t &now) const {
+    // Frametop #23: with its VR layout in force over the real monitors, a live virtual output keeps
+    // the desktop on, so every real one can be off while all their panels are hidden.
+    return vr_ && vr_->real_monitors && !vr_->hidden.empty() && vr_in_force_locked() && virtual_on(now);
   }
 
   std::optional<vr_topology_t> manager_t::vr_topology_locked(const inventory_t &now, std::string *why) const {
@@ -964,8 +975,11 @@ namespace frametop_monitors {
         continue;
       }
       const vr_point_t at {o.at.x + topology->offset.x, o.at.y + topology->offset.y};
-      if (m->on && live_place(*m) == at) continue;
+      // the primary Frametop names (#23): KDE's priority 1, if it isn't the primary already
+      const bool make_primary = id == topology->primary && !(m->on && m->primary);
+      if (m->on && live_place(*m) == at && !make_primary) continue;
       target_t t {id, true, std::nullopt, json {{"x", at.x}, {"y", at.y}}};
+      if (make_primary) t.place["priority"] = 1;
       if (!m->on && desk_) {  // (back on, as the desk record has it)
         if (const auto *was = find(*desk_, id)) t.mode = was->mode, t.scale = was->scale;
       }
@@ -1085,10 +1099,12 @@ namespace frametop_monitors {
       }
     }
     for (const auto &[client, p] : topology->pending) out.virtual_monitors[client] = live(p);
-    // The primary as it is now, unless the topology turns it off (KDE gives it to another then).
+    // The primary Frametop names (#23), else as it is now, unless the topology turns it off (KDE gives it
+    // to another then).
     for (const auto &m : now->monitors) {
       if (m.primary && out.monitors.contains(m.id)) out.primary = m.id;
     }
+    if (!topology->primary.empty()) out.primary = topology->primary;
     return out;
   }
 
