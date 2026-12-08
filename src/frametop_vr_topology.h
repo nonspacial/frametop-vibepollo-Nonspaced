@@ -29,6 +29,7 @@
  *   With every real monitor off and the switch off, the desk record ties it (an anchor at its desk place).
  *   With every real monitor off, a live virtual monitor it places ties the frame while `hidden` names
  *   any, and while it places a real one that's still off (shown again, the plan turning it on).
+ *   The desk's primary brought back on that way is made the primary in that write (`primary`).
  * - The primary Frametop names (`primary_named`, with the switch on: a real monitor's id or a virtual
  *   monitor's client) is the topology's `primary`, made KDE's and checked.
  * - Normalised: the frame goes onto the live desktop with the top left of all the outputs on at 0,0
@@ -216,6 +217,9 @@ namespace frametop_monitors {
         if (was) {  // the off-transition: back as the desk record has it
           if (const auto p = was->on ? live_place(*was) : std::nullopt) {
             out.outputs[m.id] = {true, *p};
+            // the desk's primary brought back off: the primary again in this write, and checked (KDE handed
+            // it on while it was off, to a virtual output: Frametop #23, Sol S16)
+            if (was->primary && !m.on) out.primary = m.id;
           } else if (m.on) {
             out.outputs[m.id] = {false, {}};
           }

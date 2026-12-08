@@ -2636,7 +2636,12 @@ TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
   // then "Let Frametop control ... displays" turned off: the plan let go, and Frametop's switch-off layout
   // (only the virtual monitor, against the desk). No real monitor is on to tie its frame to, so it's tied
   // to the desk record, and the real monitors the VR layout turned off come back on at their desk places
-  // in that same write.
+  // in that same write, the desk's primary made the primary again (Sol S16, round 4: else KDE leaves the
+  // taskbar on the virtual output it handed it to).
+  platform.kde_priorities = true;
+  platform.get("A").place["priority"] = 1;
+  platform.get("B").place["priority"] = 2;
+  platform.get("Virtual-1").place["priority"] = 3;
   auto manager = make();
   ASSERT_EQ(manager.set_plan(controlled()), "");
   auto lease = manager.hold();
@@ -2651,7 +2656,10 @@ TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
   ASSERT_EQ(manager.set_plan({{"monitors", {{"A", {{"on", false}}}, {"B", {{"on", false}}}}}, {"others_off", true}}), "");
   ASSERT_FALSE(platform.get("A").on);
   ASSERT_FALSE(platform.get("B").on);
+  ASSERT_TRUE(platform.get("Virtual-1").primary) << "KDE handed the primary to the virtual output";
+  ASSERT_EQ(platform.get("Virtual-1").place["priority"], 1);
   ASSERT_EQ(manager.set_plan({{"monitors", json::object()}}), "");  // the switch off: the plan let go
+  const auto writes = platform.applied.size();
   auto body = virtual_only();
   body.anchor.emplace("A", vr_point_t {0, 0});  // (Frametop's: the desk's primary at its desk place)
   EXPECT_EQ(manager.set_vr_layout(body), "") << "tied to the desk record: taken";
@@ -2659,6 +2667,19 @@ TEST_F(FrametopVrLayout, TheSwitchOffWithEveryRealMonitorHidden) {
   EXPECT_TRUE(platform.get("B").on);
   EXPECT_EQ(rel("B"), (json {{"x", 2560}, {"y", 0}})) << "back on its desk place beside A";
   EXPECT_EQ(rel("Virtual-1"), (json {{"x", 326}, {"y", -1271}}));
+  EXPECT_TRUE(platform.get("A").primary) << "the desk's primary, the primary again";
+  EXPECT_EQ(platform.get("A").place["priority"], 1);
+  EXPECT_FALSE(platform.get("Virtual-1").primary);
+  // in the switch-off write itself, the one that brings A back (no plan holds the real monitors then:
+  // their streams ended with their panels hidden, so nothing else would)
+  ASSERT_GT(platform.applied.size(), writes);
+  const auto &write = platform.applied[writes];
+  const auto a = std::find_if(write.begin(), write.end(), [](const target_t &t) {
+    return t.id == "A";
+  });
+  ASSERT_NE(a, write.end());
+  EXPECT_TRUE(a->on);
+  EXPECT_EQ(a->place.value("priority", 0), 1) << "made the primary in the write that brings it back";
 }
 
 TEST_F(FrametopVrLayout, ARollbackPutsThePrimaryBackToo) {
