@@ -2228,6 +2228,27 @@ TEST_F(FrametopVrLayout, AWriteThatFailsIsRefusedAndNeverHappensLater) {
   EXPECT_EQ(at("A"), (json {{"x", 0}, {"y", 1271}}));
 }
 
+TEST_F(FrametopVrLayout, OneThatWaitedAndFailsAtTheConnectIsForgotten) {
+  auto manager = make();
+  auto kept = layout();
+  kept.seq = 7;
+  manager_t::vr_taken_e taken {};
+  ASSERT_EQ(manager.set_vr_layout(kept, &taken), "");
+  ASSERT_EQ(taken, manager_t::vr_taken_e::pending);
+  platform.refuse = "kscreen-doctor failed";  // KWin refuses the connect's write
+  auto lease = manager.hold();
+  ASSERT_TRUE(lease) << "the stream goes on: only the layout is refused";
+  platform.refuse.clear();
+  EXPECT_FALSE(manager.vr_layout_in_force()) << "the next Remote Monitor's composition doesn't write it again";
+  EXPECT_EQ(manager.state()["vr_layout_waiting"], false);
+  EXPECT_EQ(manager.state()["vr_layout_written"], false);
+  auto second = manager.hold();  // another stream: nothing writes the refused one
+  EXPECT_NE(rel("B"), B_VR);
+  ASSERT_EQ(manager.set_vr_layout(kept, &taken), "") << "Frametop's next send";
+  EXPECT_EQ(taken, manager_t::vr_taken_e::written) << "written fresh, not stale against the forgotten one";
+  EXPECT_EQ(rel("B"), B_VR);
+}
+
 TEST_F(FrametopVrLayout, TheVirtualMonitorsConnectorIsLookedUpAtEachWrite) {
   auto manager = make();
   ASSERT_EQ(manager.set_vr_layout(layout()), "");  // pending: its client's connector then was Virtual-1

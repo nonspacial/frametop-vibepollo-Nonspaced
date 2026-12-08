@@ -368,8 +368,16 @@ namespace frametop_monitors {
       if (vr_ && vr_in_force_locked()) {
         // A layout that waited for this connect is this session's now, written once the desk
         // layout is recorded (connect_locked, above).
+        const bool waited = !vr_->for_session;
         vr_->for_session = true;
-        write_vr_locked();
+        if (!write_vr_locked() && waited) {
+          // Refused and forgotten, as a POST's is: no composition writes it later, and its seq isn't
+          // taken, so Frametop's next send is written fresh.
+          log("the VR layout that waited for this connect couldn't be written: " + last_error_ + "; it's forgotten");
+          vr_.reset();
+          vr_seq_.reset();
+          vr_boot_.reset();
+        }
       }
     }
     return std::shared_ptr<void>(new hold_t {this, client}, [](hold_t *h) {
